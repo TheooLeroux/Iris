@@ -1,6 +1,7 @@
 """Données locales, identités revues et preuves consultables. Aucune clé stockée."""
 import hashlib
 from contextlib import contextmanager
+from functools import lru_cache
 import html
 import json
 import re
@@ -18,6 +19,24 @@ RUNTIME = ROOT / 'runtime'
 def norm(value):
     value = unicodedata.normalize('NFKD', value or '').casefold().replace('&', 'and').replace('×', 'x')
     return ''.join(c for c in value if c.isalnum())
+
+
+@lru_cache(maxsize=8192)
+def library_title_keys(title):
+    exact = norm(title)
+    keys = {exact} if exact else set()
+    # Some English aliases omit articles. Keep word order, numbers and subtitles,
+    # and require several distinctive words before using this looser comparison.
+    words = re.findall(r'[^\W_]+', unicodedata.normalize('NFC', title).casefold().replace('&', ' and '))
+    if 'the' in words:
+        remaining = [w for w in words if w != 'the']
+        if sum(w not in ('of', 'a', 'an', 'and', 'in', 'to', 's') for w in remaining) >= 4:
+            keys.add(norm(''.join(remaining)))
+    return frozenset(keys)
+
+
+def work_titles(work):
+    return [work['title'], *(a for source in work['sources'] for a in source['aliases'])]
 
 
 def clean(value):
@@ -94,6 +113,8 @@ class Store:
         self.works = {}
         self.source_index = {}
         self.alias_index = {}
+        self.library_names = set()
+        self.library_source_ids = set()
         data_root = Path(data_root)
         self.library = library if library is not None else json.loads((data_root / 'mangatime-20261119-134639-04c64935.json').read_text(encoding='utf-8'))
         audit = json.loads((data_root / 'recherche-catalogues/audit-complet/resultats-revus.json').read_text(encoding='utf-8'))
@@ -120,10 +141,7 @@ class Store:
             saved = db.execute('SELECT data FROM discovered').fetchall()
         for row in saved:
             work = json.loads(row['data'])
-            if any(self.works[k]['library'] for s in work['sources'] for a in s['aliases'] for k in self.alias_index.get(norm(a), ())):
-                work['possible_library_overlap'] = True
-            if any(self.works[self.source_index[s['id']]]['library'] for s in work['sources'] if s['id'] in self.source_index):
-                work['possible_library_overlap'] = True
+            work.pop('possible_library_overlap', None)  # Derived from the current import.
             # Conserver les anciens identifiants utilisés dans les essais et retours.
             self.works[work['id']] = work
             self._index(work)
@@ -143,10 +161,13 @@ class Store:
             previous = self.works.get(self.source_index.get(source['id']))
             if not previous or not previous['library'] or work['library']:
                 self.source_index[source['id']] = work['id']
-        aliases = [work['title']] + [a for s in work['sources'] for a in s['aliases']]
-        for alias in aliases:
+        if work['library']:
+            self.library_source_ids.update(s['id'] for s in work['sources'])
+        for alias in work_titles(work):
             if norm(alias):
                 self.alias_index.setdefault(norm(alias), set()).add(work['id'])
+                if work['library']:
+                    self.library_names.update(library_title_keys(alias))
 
     def register(self, source):
         with self.lock:
@@ -173,8 +194,7 @@ class Store:
                 work['sources'].append(source)
             else:
                 work = {'id': source['id'], 'title': source['title'], 'library': None,
-                        'sources': [source], 'identity': 'fiche_catalogue',
-                        'possible_library_overlap': any(self.works[k]['library'] for k in overlapping)}
+                        'sources': [source], 'identity': 'fiche_catalogue'}
                 self.works[work['id']] = work
             self._index(work)
             if not work['library']:
@@ -192,8 +212,6 @@ class Store:
     def attach_verified_sources(self, work, other):
         """Appelé après vérification titre ET créateur, jamais sur un lien seul."""
         with self.lock:
-            if other['library'] and not work['library']:
-                work['possible_library_overlap'] = True
             known = {s['id'] for s in work['sources']}
             work['sources'].extend(s for s in other['sources'] if s['id'] not in known)
             self._index(work)
@@ -245,6 +263,10 @@ class Store:
 
     def eligibility(self, work, scope):
         sources = work['sources']
+        if not work.get('library') and (
+                any(s['id'] in self.library_source_ids for s in sources) or
+                any(self.library_names.intersection(library_title_keys(t)) for t in work_titles(work))):
+            return False, 'Titre alternatif potentiellement déjà présent dans MangaTime.'
         names = {norm(work['title'])} | {norm(a) for s in sources for a in s['aliases']}
         if work['id'] in self.recommended or any(s['id'] in self.recommended for s in sources) :
             return False, 'Déjà recommandé dans un conseil précédent.'
@@ -288,8 +310,6 @@ class Store:
                     or known_aliases & set(identity.get('aliases', []))):
                 return False, 'Déjà lu, signalé dans tes retours.'
         item = work.get('library')
-        if not item and work.get('possible_library_overlap'):
-            return False, 'Titre alternatif potentiellement déjà présent : identité à résoudre.'
         if scope == 'unread':
             allowed = not item or item['statut'] == 'À lire'
             return allowed, '' if allowed else 'Déjà commencé ou terminé dans MangaTime.'

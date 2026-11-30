@@ -1,2 +1,2 @@
-Quand Iris complète une recherche, les nouveaux titres rejoignent les choix déjà validés. Le conseil et l’historique affichent la sélection complète, sans doublons.
-Si des places restent disponibles, Iris réexamine les pistes restantes dans les limites de la recherche.
+Iris tient compte des variantes d’articles dans les titres anglais pour repérer les lectures déjà présentes dans MangaTime, y compris sous un titre romanisé.
+La vérification utilise le dernier export importé et prend en compte les nouveaux alias des fiches déjà en cache.

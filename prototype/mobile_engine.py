@@ -60,6 +60,7 @@ class Engine:
                 shutil.copyfile(source, target)
         self.data_root = library_root
         self.store = Store(self.runtime, data_root=self.data_root)
+        self.imported_library = self.store.library
         self.mangatime = MangaTime(database, mangatime_transport)
         self.catalogues = Catalogues(self.store, self.runtime)
         self.jobs = {}
@@ -91,11 +92,11 @@ class Engine:
             if not isinstance(library, list) or any(not isinstance(r, dict) or not isinstance(r.get('titre'), str)
                     or not r['titre'].strip() or not isinstance(r.get('statut'), str) for r in library):
                 raise ValueError('Export MangaTime invalide.')
-            library = [dict({'note': None, 'note_privee': None, 'listes': [], 'type': None}, **r) for r in library]
-        library = self.mangatime.library(library if library is not None else self.store.library)
         with self.lock:
             if any(not job.get('saved') for job in self.jobs.values()):
                 raise ValueError('Une recherche est déjà en cours.')
+            library = self.mangatime.library(library if library is not None else self.imported_library)
+            library = [dict({'note': None, 'note_privee': None, 'listes': [], 'type': None}, **r) for r in library]
             store = Store(self.runtime, library=library, filters=filters, data_root=self.data_root)
             self.store = store
             self.catalogues.store = store
@@ -145,7 +146,8 @@ class Engine:
                         temporary = path.with_suffix('.tmp')
                         temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
                         temporary.replace(path)
-                return self.mangatime.library(rows if rows is not None else self.store.library)
+                        self.imported_library = rows
+                return self.mangatime.library(self.imported_library)
             work = body.get('work') or {}
             if route == 'mangatime/state':
                 return self.mangatime.state(work)

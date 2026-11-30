@@ -74,6 +74,38 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertEqual(engine.request('history'), [])
         self.assertEqual(engine.request('mangatime/library'), [])
 
+    def test_discovery_checks_catalogue_alias_against_latest_import_and_cache(self):
+        title = "Attacking the Girls’ Dormitory of the Demon King"
+        alias = "Attacking the Girls' Dormitory of Demon King"
+        engine = Engine(self.runtime, self.seed)
+        source = canonical('anilist', {'id': 161933, 'title': 'Gonglüe Mowang De Nüsheng Qinshi',
+                                       'aliases': [alias]})
+        work = engine.store.register(source)
+        self.assertTrue(engine.store.eligibility(work, 'discovery')[0])
+        rows = [{'titre': title, 'statut': 'À lire'}]
+        engine.request('mangatime/library', {'library': rows})
+        self.assertEqual(engine.request('mangatime/library'), rows)
+        with patch('mobile_engine.threading.Thread.start'):
+            engine.start({'prompt': 'gl villainess'}, 'test')
+        self.assertEqual(engine.store.profile()['total'], 1)
+        for store in (engine.store, Engine(self.runtime, self.seed).store):
+            self.assertFalse(store.eligibility(store.get(work['id']), 'discovery')[0])
+            self.assertEqual(store.candidates('', 'discovery'), [])
+            sequel = store.register(canonical('test', {'id': 2, 'title': alias + ' II'}))
+            self.assertTrue(store.eligibility(sequel, 'discovery')[0])
+        engine.request('mangatime/library', {'library': []})
+        reopened = Engine(self.runtime, self.seed).store
+        self.assertTrue(reopened.eligibility(reopened.get(work['id']), 'discovery')[0])
+
+    def test_refreshed_alias_excludes_previously_eligible_candidate(self):
+        title = 'Chronicles of the Silver Dragon Queen'
+        store = Store(self.runtime, library=[{'titre': title, 'statut': 'Terminé'}], data_root=self.seed)
+        row = {'id': 123, 'title': 'Un autre nom'}
+        work = store.register(canonical('test', row))
+        self.assertTrue(store.eligibility(work, 'discovery')[0])
+        store.register(canonical('test', dict(row, aliases=['Chronicles of Silver Dragon Queen'])))
+        self.assertFalse(store.eligibility(work, 'discovery')[0])
+
     def test_bootstrap_keeps_library_and_history_across_public_update(self):
         rows = [{'titre': 'Lecture personnelle de test', 'statut': 'À lire',
                  'note': None, 'note_privee': 'Une annotation', 'type': None, 'listes': []}]

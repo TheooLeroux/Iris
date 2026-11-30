@@ -72,7 +72,6 @@ class AdvisorTests(unittest.TestCase):
         source = canonical('anilist', {'id': 'planned-alias-unknown', 'title': 'Traduction nouvelle',
                            'aliases': [work['title']], 'creators': []})
         candidate = self.store.register(source)
-        self.assertTrue(candidate['possible_library_overlap'])
         self.assertFalse(self.store.eligibility(candidate, 'discovery')[0])
 
     def test_http_defaults_to_discovery_and_preserves_explicit_backlog(self):
@@ -496,7 +495,9 @@ class AdvisorTests(unittest.TestCase):
         inspected = {w['id'] for w in works}
         saved = dict(batch, recommendations=entries[:3])
         # The second entry is no longer admissible after an identity check.
-        works[1]['possible_library_overlap'] = True
+        source = copy.deepcopy(works[1]['sources'][0])
+        source['aliases'].append(self.store.library[0]['titre'])
+        self.store.register(source)
         alias = dict(works[0], id='test:merge-alias')
         self.store.works[alias['id']] = alias
         inspected.add(alias['id'])
