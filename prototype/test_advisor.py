@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
-from agent import Advisor, validate_advice, validate_result
+from agent import Advisor, merge_advice, validate_advice, validate_result
 from app import DEFAULT_SCOPE, feedback_candidate, handler
 from storage import Store, canonical, norm
 from catalogue_clients import Catalogues
@@ -489,6 +489,26 @@ class AdvisorTests(unittest.TestCase):
         self.assertEqual(retries[1]['tags'], ['Girls Love', 'Fantasy'])
         self.assertEqual(retries[2], dict(retries[0], page=2))
         self.assertEqual([r['work']['id'] for r in result['recommendations']], [first['id'], second['id']])
+
+    def test_followup_keeps_only_valid_distinct_titles_across_batches(self):
+        works, batch = self.batch('merge-identity')
+        entries = batch['recommendations']
+        inspected = {w['id'] for w in works}
+        saved = dict(batch, recommendations=entries[:3])
+        # The second entry is no longer admissible after an identity check.
+        works[1]['possible_library_overlap'] = True
+        alias = dict(works[0], id='test:merge-alias')
+        self.store.works[alias['id']] = alias
+        inspected.add(alias['id'])
+        duplicate = dict(entries[0], candidate_id=alias['id'])
+        unverified = dict(entries[4], candidate_id='test:unknown')
+        delta = dict(batch, recommendations=[duplicate, entries[3], unverified])
+        merged = merge_advice(saved, delta, {'constraints': []}, self.store, 'discovery', inspected, set(), 5, 'absolute')
+        self.assertEqual(merged['recommendations'], [entries[0], entries[2], entries[3]])
+        self.assertIn('3 lectures retenues sur 5', merged['message'])
+        no_more = dict(batch, status='no_match', recommendations=[])
+        kept = merge_advice(merged, no_more, {'constraints': []}, self.store, 'discovery', inspected, set(), 5, 'absolute')
+        self.assertEqual(kept, merged)
 
     def test_taste_comparison_needs_reader_comment_and_candidate_evidence(self):
         work = self.candidate('comment')

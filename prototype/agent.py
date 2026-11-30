@@ -311,6 +311,37 @@ def validate_advice(result, contract, store, scope, inspected, enriched=None, co
     return list(dict.fromkeys(errors))
 
 
+def merge_advice(saved, reply, contract, store, scope, inspected, enriched, count, mode):
+    """A follow-up may contain just the additions, or repeat the full selection."""
+    additions = reply['recommendations'] if reply['status'] == 'recommendation' else []
+    saved_ids = {r['candidate_id'] for r in saved['recommendations']}
+    complete_reply = saved_ids.issubset({r['candidate_id'] for r in additions})
+    choices = additions + saved['recommendations'] if complete_reply else saved['recommendations'] + additions
+    # Stable order preserves the ranking within each group. A stronger choice gets priority over an exploration.
+    choices.sort(key=lambda r: r.get('fit') == 'exploratory')
+    result = {'status': 'recommendation', 'recommendations': [],
+              'reservations': ['La recherche n’a pas permis de valider davantage de titres distincts.']}
+    for choice in choices:
+        trial = dict(result, recommendations=[*result['recommendations'], choice])
+        if not validate_advice(trial, contract, store, scope, inspected, enriched, count, mode):
+            result = trial
+            if len(result['recommendations']) == count:
+                result['reservations'] = []
+                break
+    size = len(result['recommendations'])
+    if size == 0:
+        if not saved['recommendations'] and not reply['recommendations'] and reply['status'] != 'recommendation':
+            return reply
+        return {'status': 'no_match', 'message': 'Aucun titre examiné n’a pu être validé pour cette demande.',
+                'reservations': [], 'recommendations': []}
+    if size == count:
+        result['message'] = f'Voici les {size} lectures retenues.' if size > 1 else 'Voici la lecture retenue.'
+    else:
+        label = 'lecture retenue' if size == 1 else 'lectures retenues'
+        result['message'] = f'{size} {label} sur {count} demandées.'
+    return result
+
+
 class Advisor:
     def __init__(self, store, catalogues, client):
         self.store, self.catalogues, self.client = store, catalogues, client
@@ -327,6 +358,9 @@ class Advisor:
         searches = []
         seen_candidates = set()
         partial = None
+        reconsidered = set()
+        count = job.get('count', 5)
+        mode = job.get('mode', 'guided')
         publication_attempts = 0
         cache_consulted = False
         feedback = []
@@ -443,14 +477,28 @@ class Advisor:
                         result = partial
                         break
                     raise ValueError('Aucune réponse exploitable reçue du modèle.')
-                result = json.loads(text)
-                errors = ['La demande doit être explicitée avec set_request.'] if contract is None else validate_advice(result, contract, store, job['scope'], inspected, enriched, job.get('count',5), job.get('mode','guided'))
+                try:
+                    result = json.loads(text)
+                except ValueError:
+                    if partial is None:
+                        raise
+                    result = partial
+                    break
+                if partial is not None:
+                    result = merge_advice(partial, result, contract, store, job['scope'], inspected, enriched, count, mode)
+                errors = ['La demande doit être explicitée avec set_request.'] if contract is None else validate_advice(result, contract, store, job['scope'], inspected, enriched, count, mode)
                 chosen = [store.get(r['candidate_id']) for r in result['recommendations']]
                 discovery = job['scope'] == 'discovery' and result['status'] != 'clarification'
                 if (discovery or any(w and not w['library'] for w in chosen)) and not public_search_attempted:
                     errors.append('Tenter une recherche de candidats dans un catalogue public avant de conclure.')
                 if discovery and not cache_consulted:
                     errors.append('Consulter aussi local_candidates avec un mot ciblé pour ne pas oublier les fiches publiques déjà récupérées.')
+                if errors and partial is None and discovery and contract is not None and cache_consulted and public_search_attempted:
+                    # A single bad entry should not discard the other verified titles during a correction.
+                    retained = merge_advice({'recommendations': []}, result, contract, store, job['scope'],
+                                            inspected, enriched, count, mode)
+                    if retained['recommendations']:
+                        partial = retained
                 if errors and turn < MAX_TURNS - 1:
                     items.append({'role': 'user', 'content': 'Contrôle serveur refusé : ' + json.dumps(errors, ensure_ascii=False) + '. Corrige les preuves ou conclus honnêtement sans recommandation.'})
                     update('Vérification des critères et des preuves')
@@ -458,11 +506,13 @@ class Advisor:
                 if errors:
                     result = {'status': 'no_match', 'message': 'Je n’ai pas pu valider une sélection suffisamment étayée pour ta demande.',
                               'reservations': errors, 'recommendations': []}
-                if (discovery and not errors and partial is None and len(result['recommendations']) < job.get('count', 5)
+                if (discovery and not errors and len(result['recommendations']) < count
                         and turn < MAX_TURNS - 2 and tool_count < MAX_TOOLS - 1 and job['cost_usd'] < 0.48):
                     partial = result
-                    fresh = []
-                    if not publication_attempts:
+                    remaining = sorted(seen_candidates - inspected - reconsidered)
+                    fresh = [{'id': wid, 'title': store.get(wid)['title']} for wid in remaining]
+                    reconsidered.update(remaining)
+                    if not fresh and not publication_attempts:
                         label = 'Recherche sur Tapas, WEBTOON CANVAS et Comix'
                         update(label)
                         start = time.monotonic()
@@ -502,7 +552,10 @@ class Advisor:
                         if fresh:
                             break
                     if fresh:
-                        items.append({'role': 'user', 'content': 'Voici de nouvelles fiches de catalogue. Inspecte les pistes pertinentes pour compléter ta sélection selon la demande initiale. ' + json.dumps(fresh, ensure_ascii=False)})
+                        kept = [r['candidate_id'] for r in partial['recommendations']]
+                        items.append({'role': 'user', 'content': f'Le moteur conserve déjà {len(kept)} choix sur {count} : {kept}. '
+                                      'Inspecte les pistes pertinentes et renvoie les propositions supplémentaires avec leurs preuves. '
+                                      'Le moteur assemble la liste finale. Fiches à examiner : ' + json.dumps(fresh, ensure_ascii=False)})
                         continue
                 if partial and errors:
                     result = partial
@@ -621,12 +674,10 @@ class Advisor:
                 raise ValueError('Recherche interrompue : limite de tours atteinte.')
             result = partial
         if result is partial and result['recommendations']:
-            # A new source may have identified a library overlap or contradicted a hard filter.
-            errors = validate_advice(result, contract, store, job['scope'], inspected, enriched,
-                                     job.get('count', 5), job.get('mode', 'guided'))
-            if errors:
-                result = {'status': 'no_match', 'message': 'Les nouvelles fiches ne confirment plus la sélection initiale.',
-                          'reservations': errors, 'recommendations': []}
+            # Keep each still-valid choice if an enrichment changed the identity or publication status of another.
+            if validate_advice(result, contract, store, job['scope'], inspected, enriched, count, mode):
+                result = merge_advice(partial, dict(partial, recommendations=[]), contract, store, job['scope'],
+                                      inspected, enriched, count, mode)
         result['contract'] = contract
         result['trace'] = trace
         result['enrichment_reports'] = [{k: v for k, v in report.items() if k != 'work'} for report in enrichment_reports.values()]

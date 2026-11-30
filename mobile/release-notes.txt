@@ -1,3 +1,2 @@
-Iris élargit ses recherches sur Tapas, WEBTOON CANVAS, Comix.to et MyAnimeList quand il manque des propositions.
-Les conseils affichent les notes publiques et le nombre de votes quand ils sont disponibles.
-Les rapprochements avec tes goûts s’appuient sur tes commentaires de lecture et sur la fiche du titre proposé.
+Quand Iris complète une recherche, les nouveaux titres rejoignent les choix déjà validés. Le conseil et l’historique affichent la sélection complète, sans doublons.
+Si des places restent disponibles, Iris réexamine les pistes restantes dans les limites de la recherche.
