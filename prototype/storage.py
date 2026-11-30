@@ -67,6 +67,8 @@ def canonical(source, row):
         'publication_details': clean(row.get('status')),
         'chapters': str(row.get('chapters') or ''),
     }
+    if row.get('rating'):
+        fields['community_rating'] = row['rating']
     return {'id': sid, 'catalogue': source, 'catalogue_id': str(row['id']), 'title': title,
             'url': row.get('url', ''), 'fields': fields, 'aliases': aliases,
             'creators': [x for x in row.get('creators', []) if x], 'tags': [x for x in tags if x],
@@ -152,6 +154,9 @@ class Store:
                 work = self.works[self.source_index[source['id']]]
                 previous = next(s for s in work['sources'] if s['id'] == source['id'])
                 previous['fields'].update({k: v for k, v in source['fields'].items() if v and v != 'UNKNOWN'})
+                for key in ('status', 'country'):
+                    if source.get(key) and source[key] != 'UNKNOWN':
+                        previous[key] = source[key]
                 for key in ('aliases', 'creators', 'tags', 'genres'):
                     previous[key] = list(dict.fromkeys(previous.get(key, []) + source.get(key, [])))
                 self._index(work)

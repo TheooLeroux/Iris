@@ -870,6 +870,7 @@ class _RecommendationDetailState extends State<_RecommendationDetail> {
             _note('Piste exploratoire', '${rec['exploration_reason']}'),
           for (final note in rec['reservations'] ?? [])
             _note('À savoir', '$note'),
+          RecommendationRatings(rec['work'] as Map),
           for (final basis in rec['personal_basis'] ?? [])
             if (basis is Map && basis['explanation'] != null)
               _note('Ce qui rejoint tes goûts', '${basis['explanation']}'),
@@ -884,13 +885,20 @@ class _RecommendationDetailState extends State<_RecommendationDetail> {
               collapsedShape: const Border(),
               children: [
                 for (final source in rec['work']['sources'])
-                  if (source['url'] != null)
+                  for (final url in [
+                    if (source['url'] != null) source['url'],
+                    for (final entry
+                        in (source['fields'] as Map? ?? {}).entries)
+                      if (entry.key.toString().startsWith('reader_review_') &&
+                          entry.key.toString().endsWith('_url'))
+                        entry.value,
+                  ])
                     Padding(
                       padding: const EdgeInsets.only(bottom: 8),
                       child: Align(
                         alignment: Alignment.centerLeft,
                         child: SelectableText(
-                          '${source['url']}',
+                          '$url',
                           style: const TextStyle(
                             fontSize: 12,
                             color: _muted,

@@ -1,6 +1,38 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+class RecommendationRatings extends StatelessWidget {
+  final Map work;
+  const RecommendationRatings(this.work, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    const names = {
+      'anilist': 'AniList',
+      'myanimelist': 'MyAnimeList',
+      'comix': 'Comix',
+      'mangaupdates': 'MangaUpdates',
+    };
+    final ratings = <String>[];
+    for (final source in (work['sources'] as List? ?? []).whereType<Map>()) {
+      final rating = source['fields']?['community_rating'];
+      if (rating is String && rating.isNotEmpty) {
+        ratings.add(
+          '${names[source['catalogue']] ?? source['catalogue']} · $rating',
+        );
+      }
+    }
+    if (ratings.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Text(
+        ratings.join('\n'),
+        style: Theme.of(context).textTheme.bodySmall,
+      ),
+    );
+  }
+}
+
 class RecommendationTitle extends StatelessWidget {
   final String title;
   final TextStyle style;

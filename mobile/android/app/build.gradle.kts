@@ -60,7 +60,7 @@ flutter {
 val prepareIrisPython by tasks.registering(Sync::class) {
     from("../../../prototype") {
         include("agent.py", "advice_filters.py", "storage.py", "catalogues.py",
-            "catalogue_clients.py", "reading_links.py", "chapter_pages.py", "mobile_engine.py", "mangatime.py")
+            "catalogue_clients.py", "publications.py", "reading_links.py", "chapter_pages.py", "mobile_engine.py", "mangatime.py")
     }
     // Uniquement pour la première installation personnelle locale de l'updater.
     // Le workflow public n'active jamais cette option.

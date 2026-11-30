@@ -84,7 +84,7 @@ function renderResult(job) {
   renderCard({...job,result:{why_this:'',personal_basis:[],checks:[],evidence:[],...result}});
 }
 async function showCover(slot, work) {
-  for (const catalogue of ['mangaupdates','anilist','mangadex']) {
+  for (const catalogue of ['mangaupdates','anilist','mangadex','myanimelist','tapas','canvas','comix']) {
     for (const source of work.sources.filter(s=>s.catalogue===catalogue)) {
       try {
         const {url} = await api('/api/cover/'+encodeURIComponent(source.id));

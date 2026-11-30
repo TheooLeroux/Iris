@@ -159,6 +159,7 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
                   if (rec['fit'] == 'exploratory')
                     Text('Piste exploratoire · ${rec['exploration_reason']}'),
                   Text(rec['why_this'] ?? ''),
+                  RecommendationRatings(rec['work'] as Map),
                   for (final note in rec['reservations'] ?? []) Text(note),
                   mangaTimeAction(rec['work'] as Map),
                 ],

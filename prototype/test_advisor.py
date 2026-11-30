@@ -35,7 +35,7 @@ class AdvisorTests(unittest.TestCase):
 
     def result(self, work):
         return {'status': 'recommendation', 'candidate_id': work['id'], 'message': 'Conseil', 'why_this': 'Raison',
-                'reservations': [], 'personal_basis': [{'library_id': self.reference['id'], 'explanation': 'Comparaison'}],
+                'reservations': [], 'personal_basis': [],
                 'checks': [], 'evidence': [{'source_id': work['sources'][0]['id'], 'field': 'tags', 'quote': 'Romance'}]}
 
     def errors(self, result, work, constraints=None):
@@ -440,7 +440,8 @@ class AdvisorTests(unittest.TestCase):
         client = unittest.mock.Mock()
         client.response.side_effect = [{'output': calls}, {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(final)}]}]}]
         job = {'prompt': 'Demande', 'scope': 'discovery', 'cancel': threading.Event(), 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
-        completed = Advisor(self.store, catalogues, client).run(job, lambda _: None)
+        with patch('publications.native_search', return_value=[]):
+            completed = Advisor(self.store, catalogues, client).run(job, lambda _: None)
         self.assertEqual(catalogues.enrich.call_count, 1)
         self.assertEqual(completed['enrichment_reports'][0]['candidate_id'], work['id'])
         self.assertNotIn('work', completed['enrichment_reports'][0])
@@ -450,6 +451,74 @@ class AdvisorTests(unittest.TestCase):
         result['recommendations'][-1] = result['recommendations'][0]
         errors = validate_advice(result, {'constraints': []}, self.store, 'discovery', {w['id'] for w in works})
         self.assertTrue(any('doublon' in e for e in errors))
+
+    def test_short_magic_search_tries_other_catalogue_then_next_page(self):
+        works, batch = self.batch('magic-discovery')
+        first, second = works[:2]
+        prompt = 'GL avec magie'
+        constraints = [{'id': key, 'description': description, 'user_quote': quote, 'kind': 'topic',
+                        'value': key, 'priority': 'core'} for key, description, quote in
+                       [('gl', 'Relation GL', 'GL'), ('magic', 'Présence de magie', 'magie')]]
+        for work, choice in zip(works, batch['recommendations']):
+            source = work['sources'][0]
+            source['fields']['synopsis'] = ('Two women fall in love while restoring a house together. '
+                                             'There are also witches teaching magic in the village school. '
+                                             'The story follows the couple as they gradually learn to live together.')
+            choice['checks'] = [{'constraint_id': key, 'verdict': 'supported', 'explanation': quote,
+                                 'evidence': [{'source_id': source['id'], 'field': 'synopsis', 'quote': quote}]}
+                                for key, quote in [('gl', 'Two women fall in love'), ('magic', 'witches teaching magic')]]
+        catalogues = unittest.mock.Mock()
+        catalogues.search.side_effect = [[first], TimeoutError('indisponible'), [second]]
+        def call(name, **args):
+            return {'type': 'function_call', 'name': name, 'call_id': name, 'arguments': json.dumps(args)}
+        def final(n):
+            result = dict(batch, recommendations=batch['recommendations'][:n], reservations=['Recherche partielle'] if n == 1 else [])
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+        client = unittest.mock.Mock()
+        client.response.side_effect = [
+            {'output': [call('set_request', summary=prompt, constraints=constraints), call('local_candidates', query='witch'),
+                        call('catalogue_search', source='anilist', title='', tags=['Yuri', 'Fantasy'], excluded_tags=[],
+                             country='', finished=True, page=1, limit=1), call('inspect_work', candidate_id=first['id'])]},
+            final(1), {'output': [call('inspect_work', candidate_id=second['id'])]}, final(2)]
+        job = {'prompt': 'GL avec magie', 'scope': 'discovery', 'count': 2, 'cancel': threading.Event(),
+               'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
+        with patch('publications.native_search', return_value=[]):
+            result = Advisor(self.store, catalogues, client).run(job, lambda _: None)
+        retries = [c.kwargs for c in catalogues.search.call_args_list]
+        self.assertEqual(retries[1]['source'], 'myanimelist')
+        self.assertEqual(retries[1]['tags'], ['Girls Love', 'Fantasy'])
+        self.assertEqual(retries[2], dict(retries[0], page=2))
+        self.assertEqual([r['work']['id'] for r in result['recommendations']], [first['id'], second['id']])
+
+    def test_taste_comparison_needs_reader_comment_and_candidate_evidence(self):
+        work = self.candidate('comment')
+        result = self.result(work)
+        basis = {'library_id': self.reference['id'], 'explanation': 'Comparaison',
+                 'comment_quote': 'Commentaire inventé', 'candidate_evidence': result['evidence'][0]}
+        result['personal_basis'] = [basis]
+        self.assertTrue(self.errors(result, work))
+        basis['comment_quote'] = self.reference['library']['note_privee'][:40]
+        self.assertEqual(self.errors(result, work), [])
+        basis['candidate_evidence'] = dict(basis['candidate_evidence'], quote='Détail inventé')
+        self.assertTrue(self.errors(result, work))
+
+    def test_myanimelist_discovery_keeps_score_voters_and_identity(self):
+        client = Catalogues(self.store, Path(self.temp.name))
+        row = {'mal_id': 456, 'title': 'Public score fixture', 'url': 'https://myanimelist.net/manga/456',
+               'type': 'Manhwa', 'status': 'Finished', 'score': 8.2, 'scored_by': 183, 'genres': [{'name': 'Fantasy'}]}
+        with patch.object(client, 'taxonomy', return_value={'tags': {'Fantasy': 10}}), patch.object(client, 'fetch', return_value={'data': [row]}) as fetch:
+            work, = client.search('myanimelist', '', ['Fantasy'], [], 'KR', True, 5, 2)
+            url = fetch.call_args.args[1]
+            for part in ('page=2', 'genres=10', 'type=manhwa', 'status=complete', 'order_by=score'):
+                self.assertIn(part, url)
+        fields = work['sources'][0]['fields']
+        self.assertEqual((fields['status'], fields['country'], fields['community_rating']), ('FINISHED', 'KR', '8.2/10 (183 votes)'))
+        with patch.object(client, 'fetch', return_value={'data': [
+            {'mal_id': 7, 'is_spoiler': True, 'url': 'spoiler', 'review': 'spoiler'},
+            {'mal_id': 8, 'is_spoiler': False, 'url': 'review-url', 'review': 'Slow romance'}]}):
+            result = client.reader_reviews(work['id'])
+            self.assertEqual(result['fields'], {'reader_review_8': 'Slow romance', 'reader_review_8_url': 'review-url'})
+            self.assertEqual(self.store.card(work, full=True)['sources'][0]['fields']['reader_review_8'], 'Slow romance')
 
     def test_alternate_catalogue_entry_cannot_count_as_another_work(self):
         works, result = self.batch('alias-duplicate')
@@ -492,6 +561,9 @@ class AdvisorTests(unittest.TestCase):
             choice = {k:v for k,v in self.result(work).items() if k != 'status'}
             source = work['sources'][0]
             choice['evidence'] = [{'source_id': source['id'], 'field': 'title', 'quote': source['fields']['title'][:80]}]
+            choice['personal_basis'] = [{'library_id': self.reference['id'], 'explanation': 'Comparaison',
+                                         'comment_quote': self.reference['library']['note_privee'][:40],
+                                         'candidate_evidence': choice['evidence'][0]}]
             choices.append(choice)
             calls.append({'type': 'function_call', 'name': 'inspect_work', 'call_id': 'inspect'+str(i),
                           'arguments': json.dumps({'candidate_id': work['id']})})
