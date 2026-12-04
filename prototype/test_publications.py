@@ -103,8 +103,12 @@ class PublicationTests(unittest.TestCase):
             {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(final)}]}]}]
         job = {'prompt': 'GL fantasy', 'scope': 'discovery', 'count': 1, 'cancel': threading.Event(),
                'cost_usd': 0, 'input_tokens': 0, 'output_tokens': 0}
-        with patch('publications.load_html', return_value=tapas()):
-            result = Advisor(self.store, None, client).run(job, lambda _: None)
+        catalogues = Mock()
+        catalogues.search.return_value = []
+        catalogues.taxonomy.return_value = {'tags': ['Fantasy', 'Romance']}
+        with patch('publications.load_html', return_value=tapas()), patch('publications.native_search',
+                side_effect=lambda source, keyword: [TAPAS] if source == 'tapas' else []):
+            result = Advisor(self.store, catalogues, client).run(job, lambda _: None)
         self.assertEqual(result['recommendations'][0]['work']['sources'][0]['url'], TAPAS)
         self.assertEqual(job['web_search_calls'], 1)
         self.assertEqual(job['cost_usd'], 0.0104)

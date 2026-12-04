@@ -493,9 +493,9 @@ class AdvisorTests(unittest.TestCase):
         with patch('publications.native_search', return_value=[]):
             result = Advisor(self.store, catalogues, client).run(job, lambda _: None)
         retries = [c.kwargs for c in catalogues.search.call_args_list]
-        self.assertEqual(retries[1]['source'], 'myanimelist')
-        self.assertEqual(retries[1]['tags'], ['Girls Love', 'Fantasy'])
-        self.assertEqual(retries[2], dict(retries[0], page=2))
+        self.assertTrue(any(r['source'] == 'myanimelist' and r['tags'] == ['Girls Love', 'Fantasy'] for r in retries))
+        first_page = next(r for r in retries if r['source'] == 'anilist' and r['page'] == 1)
+        self.assertIn(dict(first_page, page=2), retries)
         self.assertEqual([r['work']['id'] for r in result['recommendations']], [first['id'], second['id']])
 
     def test_followup_keeps_only_valid_distinct_titles_across_batches(self):

@@ -1,2 +1,2 @@
-Pour les recherches par thème, Iris examine aussi les œuvres bien notées de plusieurs époques, dont les séries plus anciennes quand la demande laisse le choix de la période.
-Même une première sélection complète peut être reclassée après comparaison des synopsis et des avis disponibles. Les découvertes thématiques présentées comme bien étayées doivent citer le synopsis.
+Iris lance la recherche de découvertes en parallèle sur AniList, MangaDex, MyAnimeList, MangaUpdates, Tapas, WEBTOON CANVAS et Comix. Les résultats sont réunis avant le classement, même si une source trouve déjà assez de titres.
+MangaUpdates peut désormais trouver des séries par genre et par catégorie. Dans l’historique, « Sources de la recherche initiale » indique les fiches trouvées, les pistes admissibles et les sources indisponibles.

@@ -1,13 +1,14 @@
 """Conseiller à outils : Sol interprète, le serveur contrôle identités et preuves."""
 import json
+from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 import re
 import time
 import urllib.error
 import urllib.request
 from storage import norm, narrative_quality
-from advice_filters import FILTER_MEANINGS
-from catalogue_clients import further_searches
+from advice_filters import FILTER_MEANINGS, GENRES
+from catalogue_clients import CATALOGUES, further_searches, translate_tags
 from publications import DOMAINS, discover
 
 MODEL = 'gpt-6.2-sol'
@@ -64,13 +65,15 @@ def tool(name, description, properties):
 TOOLS = [
     tool('set_request', 'Fixer les critères cités dans la demande. priority suit les définitions des instructions. kind=setting pour le décor, publication_period pour une période de parution demandée (y compris récent), topic pour une relation, un personnage ou un thème. country: KR/JP/CN ; finished: true.', {
         'summary': STRING, 'constraints': {'type': 'array', 'items': CONSTRAINT},
+        'search_tags': {'type': 'array', 'items': STRING, 'maxItems': 5,
+                        'description': 'Genres et thèmes publics en anglais pour chercher dans les catalogues. Vide pour une recherche par titre.'},
         'format_preference': {'type': 'string', 'enum': ['prefer_series', 'prefer_one_shots', 'any'],
                               'description': 'prefer_series par défaut, prefer_one_shots si demandés, any si le lecteur accepte explicitement les deux.'}}),
     tool('library_search', 'Lire des références personnelles : notes, commentaires, statuts et thèmes. Une recherche vide retourne des œuvres diverses très appréciées ET quelques contre-exemples. Le texte recherche dans titres, alias et métadonnées. À lire ne prouve aucun goût.', {
         'query': STRING, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 16}}),
     tool('local_candidates', 'Chercher les fiches publiques déjà récupérées ET les œuvres de bibliothèque autorisées par le périmètre. Utiliser un mot distinctif du thème, éventuellement en anglais ou un alias. Cela évite d’oublier une bonne piste de recherches précédentes ; la bibliothèque reste exclue en découverte. Le cache n’est pas tout le catalogue.', {'query': STRING}),
     tool('taxonomy', 'Noms exacts des thèmes utilisables comme filtres, propres à chaque catalogue.', {'source': {'type': 'string', 'enum': ['anilist', 'mangadex', 'mangaupdates', 'myanimelist']}}),
-    tool('catalogue_search', 'AniList, MangaDex et MyAnimeList acceptent un titre ou des filtres. MyAnimeList trie les recherches thématiques par note. Consulter taxonomy pour les thèmes du catalogue. MangaUpdates recherche par titre. Commencer page 1, garder la même taille de page pour continuer.', {
+    tool('catalogue_search', 'La première recherche en découverte interroge en parallèle les quatre catalogues et les trois plateformes. Fournir les tags anglais du thème, et un titre seulement pour une recherche par titre. Examiner les résultats de plusieurs sources avant les recherches ciblées. MangaUpdates accepte des genres et catégories.', {
         'source': {'type': 'string', 'enum': ['anilist', 'mangadex', 'mangaupdates', 'myanimelist']},
         'title': STRING, 'tags': STRINGS, 'excluded_tags': STRINGS, 'country': STRING,
         'finished': {'type': 'boolean'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20},
@@ -98,7 +101,7 @@ Décider critère par critère. supported signifie que la fiche étaye le critè
 • exploratory : au plus une piste en fin de liste, après enrichissement. Tous les critères stricts doivent être étayés. Un seul critère central peut rester incertain si un indice précis motive le rapprochement. Aucun critère central ne peut être contredit. Indique dans exploration_reason et reservations ce qui donne envie de tenter la lecture et ce qui demeure incertain. Garde les verdicts des autres critères tels quels.
 • Si moins d’œuvres que le nombre demandé méritent une recommandation, rends-les et explique brièvement dans les reservations globales pourquoi la liste s’arrête là. Une sélection uniquement exploratoire est possible. Si aucune piste ne tient après recherche, rends no_match en indiquant la limite rencontrée. Utilise clarification si la réponse à une question précise changerait réellement la sélection. Dans ces deux cas, recommendations est vide.
 
-En découverte, emploie publication_search dès le premier lot de recherches pour les webcomics, GL et romances indépendantes (Tapas et CANVAS), et pour les mangas, manhwas ou manhuas (Comix). Une fiche de plateforme identifiée peut suffire à recommander une œuvre. Envoie uniquement des mots-clés publics, titres et critères de lecture. Les filtres de l’utilisateur s’appliquent aussi aux œuvres de ces plateformes.
+En découverte, lance une première catalogue_search thématique, y compris si le lecteur cite une œuvre de référence. Le moteur consulte automatiquement les catalogues et plateformes en parallèle. Examine leurs résultats réunis et compare les œuvres distinctes selon les critères du lecteur. Réserve les appels suivants à une nouvelle piste, une autre page ou une fiche à approfondir. Une fiche de plateforme identifiée peut suffire à recommander une œuvre. Envoie uniquement des mots-clés publics, titres et critères de lecture.
 
 Pour « GL avec magie », évalue séparément la relation GL et la présence de magie. Des sorcières ou une école de magie sont des pistes de recherche, jamais des conditions supplémentaires. La magie peut être indépendante de la romance. Applique ce principe à toute combinaison de thèmes. Pour les jugements de qualité, distingue les faits de la fiche, les appréciations des lecteurs et ton interprétation.
 
@@ -379,6 +382,34 @@ class Advisor:
     def __init__(self, store, catalogues, client):
         self.store, self.catalogues, self.client = store, catalogues, client
 
+    def lookup_discovery_source(self, source, base, query, keyword, job):
+        if job['cancel'].is_set():
+            raise Cancelled()
+        if source in DOMAINS:
+            response = {}
+            if source == 'comix':
+                if job['cost_usd'] >= 0.48:
+                    return {'error': 'Limite de budget de la recherche web atteinte.'}
+                response = self.client.search_publications(query, [source])
+                if not isinstance(response, dict):
+                    return {'error': 'Recherche web Comix indisponible.'}
+                if not any(x.get('type') == 'web_search_call' and x.get('status') == 'completed'
+                           for x in response.get('output', [])):
+                    return {'error': 'Recherche web Comix indisponible.', 'response': response}
+            works, unreadable = discover(response, [source], self.store, keyword)
+            return {'works': works, 'response': response, 'unreadable': unreadable,
+                    'error': 'Certaines fiches sont inaccessibles.' if unreadable else None}
+        args = dict(base, source=source)
+        if source != 'mangaupdates' and source != base.get('source') and (base['tags'] or base['excluded_tags']):
+            label = {'anilist': 'Yuri', 'myanimelist': 'Girls Love', 'mangadex': "Girls' Love"}[source]
+            args = translate_tags(args, self.catalogues.taxonomy(source), label)
+            if args is None:
+                return {'incompatible': True, 'error': 'Filtres incompatibles avec ce catalogue.'}
+        works = self.catalogues.search(**args)
+        if isinstance(works, dict):
+            return {'args': args, 'error': works.get('error', 'Recherche indisponible.')}
+        return {'args': args, 'works': works}
+
     def run(self, job, update):
         store = self.store
         contract = None
@@ -396,6 +427,9 @@ class Advisor:
         comparison_ids = []
         compared = False
         review_reports = {}
+        public_scope = job['scope'] in ('discovery', 'unread')
+        coverage = {}
+        source_candidates = {}
         count = job.get('count', 5)
         mode = job.get('mode', 'guided')
         publication_attempts = 0
@@ -421,7 +455,7 @@ class Advisor:
             context['previous_request_and_advice'] = job['previous']
 
         def search_catalogue(args, new_only=False):
-            if job['scope'] == 'discovery' and args.get('tags') and not args.get('title'):
+            if public_scope and args.get('tags') and not args.get('title'):
                 args = dict(args, limit=max(args.get('limit', 6), min(20, 3 * count)))
             searches.append((args, 0))
             found = self.catalogues.search(**args)
@@ -546,6 +580,67 @@ class Advisor:
                 output['web_error'] = web_error
             return output
 
+        def discovery_search(seed, query, keyword):
+            """Gather independent sources before mutating ranking, budget or trace on this thread."""
+            nonlocal publication_attempts, public_search_attempted
+            base = dict({'title': '', 'tags': [], 'excluded_tags': [], 'country': '', 'finished': False}, **seed)
+            filters = job.get('filters', [])
+            base['tags'] = list(dict.fromkeys([*base['tags'], *(GENRES[f[6:]][0] for f in filters if f.startswith('genre:'))]))[:5]
+            base['country'] = next((f[8:] for f in filters if f.startswith('country:')), base['country'])
+            base.update(finished='finished' in filters or base['finished'], page=1,
+                        limit=min(20, max(base.get('limit', 6), count * 3)))
+            update('Recherche parallèle dans les catalogues et les plateformes')
+            sources = (*CATALOGUES, *DOMAINS)
+            with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+                pending = {source: pool.submit(self.lookup_discovery_source, source, base, query, keyword, job) for source in sources}
+            if job['cancel'].is_set():
+                raise Cancelled()
+            batches = []
+            publication_attempts += 1
+            for source, future in pending.items():
+                try:
+                    batch = future.result()
+                except Cancelled:
+                    raise
+                except Exception as exc:
+                    batch = {'error': str(exc)[:300]}
+                works, error = batch.get('works', []), batch.get('error')
+                if batch.get('response'):
+                    account(batch['response'])
+                if batch.get('args'):
+                    searches.append((batch['args'], len(works)))
+                coverage[source] = {'status': ('partial' if works else 'unavailable') if error else
+                                    ('found' if works else 'empty'), 'found': len(works)}
+                if batch.get('incompatible'):
+                    coverage[source]['status'] = 'unsupported'
+                if error:
+                    coverage[source]['reason'] = error
+                trace.append({'tool': 'discovery_source', 'label': 'Recherche dans ' + source,
+                              'arguments': {'source': source}, 'ok': not error, **coverage[source], 'unreadable': batch.get('unreadable', [])})
+                batches.append((source, works))
+            public_search_attempted = True
+            combined, identities = [], []
+            representatives = set()
+            by_source = []
+            for source, works in batches:
+                candidates = shortlist(works, False)['candidates']
+                source_candidates[source] = [c['id'] for c in candidates]
+                by_source.append(candidates)
+                if candidates:
+                    representatives.add(candidates[0]['id'])
+                coverage[source]['eligible'] = len(candidates)
+            for row in zip_longest(*by_source):
+                for candidate in row:
+                    if candidate:
+                        identity = work_identity(store.get(candidate['id']))
+                        if not overlaps(identity, identities):
+                            combined.append(candidate)
+                            identities.append(identity)
+            combined.sort(key=lambda c: (c['id'] not in representatives, search_rank(store.get(c['id']))))
+            selected = sorted(combined[:max(14, count * 4)], key=lambda c: search_rank(store.get(c['id'])))
+            return {'candidates': selected, 'source_coverage': coverage,
+                    'instruction': 'Compare les pistes de ces différentes sources avant de choisir les fiches à approfondir.'}
+
         update('Compréhension de ta demande')
         for turn in range(MAX_TURNS):
             if job['cancel'].is_set():
@@ -591,16 +686,18 @@ class Advisor:
                                           ranked_reply=compared)
                 errors = ['La demande doit être explicitée avec set_request.'] if contract is None else validate_advice(result, contract, store, job['scope'], inspected, enriched, count, mode)
                 chosen = [store.get(r['candidate_id']) for r in result['recommendations']]
-                discovery = job['scope'] == 'discovery' and result['status'] != 'clarification'
+                discovery = public_scope and result['status'] != 'clarification'
                 if (discovery or any(w and not w['library'] for w in chosen)) and not public_search_attempted:
                     errors.append('Tenter une recherche de candidats dans un catalogue public avant de conclure.')
                 if discovery and not cache_consulted:
                     errors.append('Consulter aussi local_candidates avec un mot ciblé pour ne pas oublier les fiches publiques déjà récupérées.')
+                if discovery and not coverage:
+                    errors.append('Lancer la recherche parallèle avec catalogue_search ou publication_search avant de conclure.')
                 if errors and partial is None and discovery and contract is not None and cache_consulted and public_search_attempted:
                     # A single bad entry should not discard the other verified titles during a correction.
                     retained = merge_advice({'recommendations': []}, result, contract, store, job['scope'],
                                             inspected, enriched, count, mode)
-                    if retained['recommendations']:
+                    if coverage and retained['recommendations']:
                         partial = retained
                 if errors and turn < MAX_TURNS - 1:
                     items.append({'role': 'user', 'content': 'Contrôle serveur refusé : ' + json.dumps(errors, ensure_ascii=False) + '. Corrige les preuves ou conclus honnêtement sans recommandation.'})
@@ -632,6 +729,17 @@ class Advisor:
                                                and not overlaps(work_identity(w), identities)), None)
                             if challenger:
                                 ordered = [challenger, *ordered]
+                        if quality_pass and source_candidates:
+                            representatives = []
+                            represented = list(identities)
+                            for ids in source_candidates.values():
+                                candidate = next((w for w in ordered if w['id'] in ids
+                                                  and not overlaps(work_identity(w), represented)
+                                                  and store.eligibility(w, job['scope'])[0]), None)
+                                if candidate:
+                                    representatives.append(candidate)
+                                    represented.append(work_identity(candidate))
+                            ordered = sorted(representatives, key=search_rank) + ordered
                         for work in ordered:
                             identity = work_identity(work)
                             if not overlaps(identity, identities) and store.eligibility(work, job['scope'])[0]:
@@ -794,15 +902,25 @@ class Advisor:
                     elif name == 'taxonomy':
                         output = self.catalogues.taxonomy(args['source'])
                     elif name == 'catalogue_search':
-                        public_search_attempted = True
-                        output = search_catalogue(args)
-                        if (not sampled and job['scope'] == 'discovery' and args.get('tags') and not args.get('title')
+                        if public_scope and not coverage:
+                            words = [args.get('title'), *args.get('tags', []), args.get('country')]
+                            query = ' '.join(x for x in words if x) or 'manga manhwa webcomic'
+                            keyword = args.get('title') or next(iter(args.get('tags', [])), query)
+                            output = discovery_search(args, query, keyword)
+                        else:
+                            public_search_attempted = True
+                            output = search_catalogue(args)
+                        if (not sampled and public_scope and args.get('tags') and not args.get('title')
                                 and tool_count < MAX_TOOLS - 2):
                             sampled = True
                             update('Comparaison avec les titres bien notés de plusieurs époques')
                             output['comparison_samples'] = sample_catalogue(args)
                     elif name == 'publication_search':
-                        output = search_publications(**args)
+                        if public_scope and not coverage:
+                            tags = contract.get('search_tags') or [c['value'] for c in contract['constraints'] if c['kind'] in ('topic', 'setting')]
+                            output = discovery_search({'tags': tags or [args['keyword']]}, args['query'], args['keyword'])
+                        else:
+                            output = search_publications(**args)
                     elif name == 'reader_reviews':
                         work = store.get(args['candidate_id'])
                         if not work:
@@ -840,7 +958,7 @@ class Advisor:
                     else:
                         raise ValueError('Outil inconnu.')
                     trace.append({'tool': name, 'label': label, 'arguments': args, 'ok': 'error' not in output if isinstance(output, dict) else True,
-                                  **({'eligible': len(output['candidates']), 'excluded': len(output['excluded'])}
+                                  **({'eligible': len(output['candidates']), 'excluded': len(output.get('excluded', []))}
                                      if name in ('catalogue_search', 'publication_search') and 'candidates' in output else {}),
                                   **({'unreadable': output['unreadable']} if name == 'publication_search' and 'unreadable' in output else {}),
                                   **({'web_error': output['web_error']} if name == 'publication_search' and 'web_error' in output else {}),
@@ -859,9 +977,9 @@ class Advisor:
             if validate_advice(result, contract, store, job['scope'], inspected, enriched, count, mode):
                 result = merge_advice(partial, dict(partial, recommendations=[]), contract, store, job['scope'],
                                       inspected, enriched, count, mode)
-        if job['scope'] == 'discovery' and result['status'] != 'clarification' and len(result['recommendations']) < count:
+        if public_scope and result['status'] != 'clarification' and len(result['recommendations']) < count:
             retained = len(result['recommendations'])
-            attempts = {args['source'] for args, _ in searches}
+            attempts = {args['source'] for args, _ in searches} | set(coverage)
             for entry in trace:
                 if entry['tool'] == 'publication_search':
                     attempts.update(entry['arguments'].get('platforms', []))
@@ -874,6 +992,15 @@ class Advisor:
                 summary += ' La recherche a atteint sa limite pour cette demande.'
             result['reservations'].append(summary)
         result['contract'] = contract
+        if coverage:
+            result['source_coverage'] = coverage
+            unavailable = [source for source, report in coverage.items() if report['status'] in ('unavailable', 'partial')]
+            contributing = [source for source, report in coverage.items() if report['eligible']]
+            if unavailable:
+                result['reservations'].append('Recherche limitée sur ' + ', '.join(unavailable) + '.')
+            if len(contributing) == 1:
+                result['reservations'].append('Une seule source a fourni des pistes admissibles lors de la recherche parallèle : '
+                                              + contributing[0] + '.')
         result['trace'] = trace
         result['enrichment_reports'] = [{k: v for k, v in report.items() if k != 'work'} for report in enrichment_reports.values()]
         for recommendation in result['recommendations']:

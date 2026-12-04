@@ -10,6 +10,8 @@ import urllib.request
 from datetime import date
 from storage import RUNTIME, canonical, norm, narrative_quality
 
+CATALOGUES = ('anilist', 'mangadex', 'myanimelist', 'mangaupdates')
+
 FIELDS = '''id format startDate{year} title{romaji english native} synonyms countryOfOrigin status chapters genres
 averageScore stats{scoreDistribution{amount}}
 tags{name rank isMediaSpoiler isGeneralSpoiler} description(asHtml:false) siteUrl
@@ -163,7 +165,10 @@ class Catalogues:
         if source == 'mangadex':
             data = self.fetch(source, 'https://api.mangadex.org/manga/tag', ttl=604800)
             return {'tags': {x['attributes']['name']['en']: x['id'] for x in data['data']}}
-        return {'information': 'MangaUpdates : recherche par titre uniquement, puis genres et catégories des fiches.'}
+        if source == 'mangaupdates':
+            rows = self.fetch(source, 'https://api.mangaupdates.com/v1/genres', ttl=604800)
+            return {'genres': [row['genre'] for row in rows], 'tags': [], 'information': 'Les autres thèmes sont des catégories.'}
+        return {'error': 'Catalogue inconnu.'}
 
     def reviews_for_comparison(self, candidate_ids):
         """One AniList request for the shortlist. Fall back to an identified MAL record."""
@@ -340,12 +345,33 @@ class Catalogues:
             rows = self.fetch(source, 'https://api.jikan.moe/v4/manga?' + urllib.parse.urlencode(params))['data']
             records = [self.myanimelist(row) for row in rows if row.get('type') in ('Manga', 'Manhwa', 'Manhua', 'One-shot', 'Doujinshi')]
         elif source == 'mangaupdates':
-            if not title.strip() or tags or excluded_tags or country or finished:
-                return {'error': 'MangaUpdates : renseigner seulement un titre ; aucun filtre ici.'}
-            payload = {'search': title, 'perpage': min(limit, 3)}
+            payload = {'perpage': min(limit, 3)}
+            if title:
+                payload['search'] = title
+            else:
+                payload['orderby'] = 'rating'
+            if country:
+                payload['type'] = [{'JP': 'Manga', 'KR': 'Manhwa', 'CN': 'Manhua'}[country]]
+            if finished:
+                payload['filter'] = 'completed'
+            if tags or excluded_tags:
+                genres = {norm(t): t for t in self.taxonomy(source)['genres']}
+                def label(tag):
+                    return 'Yuri' if norm(tag) in ('girlslove', 'yuri') else tag
+                for tag in tags:
+                    name = label(tag)
+                    genre = genres.get(norm(name))
+                    payload.setdefault('genre' if genre else 'category', []).append(genre or name)
+                for tag in excluded_tags:
+                    genre = genres.get(norm(label(tag)))
+                    if not genre:
+                        return {'error': 'Catégorie exclue non prise en charge par MangaUpdates.'}
+                    payload.setdefault('exclude_genre', []).append(genre)
             if page > 1:
                 payload['page'] = page
             data = self.fetch(source, 'https://api.mangaupdates.com/v1/series/search', payload)
+            if not data.get('results') and payload.get('genre') and payload.pop('category', None):
+                data = self.fetch(source, 'https://api.mangaupdates.com/v1/series/search', payload)
             records = []
             for entry in data.get('results', [])[:3]:
                 row = entry['record']

@@ -14,6 +14,7 @@ from storage import Store, canonical
 
 class DistributionEngineTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch('publications.native_search', return_value=[]))
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -50,8 +51,9 @@ class DistributionEngineTests(unittest.TestCase):
             result = dict(status='recommendation', recommendations=choices, message=message, reservations=['Pour la dernière place.'])
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
         client = Mock()
+        client.search_publications.return_value = {'output': [{'type': 'web_search_call', 'status': 'completed'}]}
         catalogues = Mock()
-        catalogues.taxonomy.return_value = {'tags': []}
+        catalogues.taxonomy.return_value = {'tags': ['Villainess', 'Fantasy', 'Romance']}
         catalogues.comparison_searches.return_value = []
         catalogues.reviews_for_comparison.return_value = {}
         catalogues.search.return_value = works[:4]
@@ -77,6 +79,82 @@ class DistributionEngineTests(unittest.TestCase):
         engine = Engine(self.runtime, self.seed)
         self.assertEqual(engine.request('history'), [])
         self.assertEqual(engine.request('mangatime/library'), [])
+
+    def test_mangaupdates_searches_genre_and_category_then_preserves_filters_on_fallback(self):
+        store = Store(self.runtime, data_root=self.seed)
+        catalogues = Catalogues(store, self.runtime)
+        requests = []
+        def fetch(source, url, payload=None, ttl=0):
+            if url.endswith('/genres'):
+                return [{'genre': g} for g in ('Yuri', 'Fantasy', 'Horror')]
+            requests.append(dict(payload))
+            return {'results': []}
+        with patch.object(catalogues, 'fetch', side_effect=fetch):
+            self.assertEqual(catalogues.search('mangaupdates', '', ['Girls Love', 'Fantasy', 'Villainess'],
+                                               ['Horror'], 'CN', True), [])
+        self.assertEqual(requests[0]['category'], ['Villainess'])
+        self.assertEqual(requests[1], {'genre': ['Yuri', 'Fantasy'], 'type': ['Manhua'], 'orderby': 'rating',
+                                       'exclude_genre': ['Horror'], 'perpage': 3, 'filter': 'completed'})
+
+    def test_parallel_sources_replace_one_of_five_even_when_a_catalogue_fails(self):
+        store = Store(self.runtime, data_root=self.seed)
+        works = [store.register(canonical('test', {'id': i, 'title': f'Série {i}', 'chapters': 20,
+                 'synopsis': 'A friendship grows into a romance. ' * 6})) for i in range(6)]
+        gate = threading.Barrier(7, timeout=5)
+        first_done = threading.Event()
+        catalogues, client = Mock(), Mock()
+        catalogues.taxonomy.return_value = {'tags': ['Romance']}
+        catalogues.comparison_searches.return_value = []
+        def find(source, **args):
+            gate.wait()
+            if source == 'anilist':
+                first_done.set()
+                return works[:5]
+            if source == 'myanimelist':
+                raise TimeoutError('Catalogue indisponible')
+            if source == 'mangadex':
+                self.assertTrue(first_done.wait(3))
+                return [works[0], works[5]]
+            return []
+        catalogues.search.side_effect = find
+        def web(query, platforms):
+            self.assertEqual(platforms, ['comix'])
+            gate.wait()
+            return {'output': [{'type': 'web_search_call', 'status': 'completed'}]}
+        client.search_publications.side_effect = web
+        def native(source, keyword):
+            gate.wait()
+            return []
+        def call(name, **args):
+            return {'type': 'function_call', 'call_id': name, 'name': name, 'arguments': json.dumps(args)}
+        def answer(indices):
+            choices = [{'candidate_id': works[i]['id'], 'fit': 'strong', 'checks': [], 'personal_basis': [],
+                        'evidence': [{'source_id': works[i]['id'], 'field': 'synopsis', 'quote': 'grows into a romance'}]}
+                       for i in indices]
+            body = {'status': 'recommendation', 'message': 'Choix', 'recommendations': choices, 'reservations': []}
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(body)}]}]}
+        def respond(items, context, final_only=False):
+            if client.response.call_count == 1:
+                return {'output': [call('set_request', summary='romance', constraints=[]), call('local_candidates', query='absent'),
+                                   call('catalogue_search', source='anilist', title='', tags=['Romance']),
+                                   *(call('inspect_work', candidate_id=w['id']) for w in works[:5])]}
+            if client.response.call_count == 2:
+                pooled = json.loads(next(i['output'] for i in items if i.get('type') == 'function_call_output'
+                                         and i['call_id'] == 'catalogue_search'))
+                self.assertEqual(len(pooled['source_coverage']), 7)
+                self.assertEqual(len(pooled['candidates']), 6)
+                self.assertEqual(pooled['source_coverage']['myanimelist']['status'], 'unavailable')
+                return answer(range(5))
+            self.assertIn('Série 5', items[-1]['content'])
+            return answer([5, 0, 1, 2, 3])
+        client.response.side_effect = respond
+        job = {'prompt': 'Une romance', 'scope': 'discovery', 'count': 5, 'cancel': threading.Event(),
+               'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
+        with patch('publications.native_search', side_effect=native):
+            result = Advisor(store, catalogues, client).run(job, lambda _: None)
+        self.assertEqual([r['candidate_id'] for r in result['recommendations']], [works[i]['id'] for i in [5, 0, 1, 2, 3]])
+        self.assertEqual(result['source_coverage']['mangadex']['eligible'], 2)
+        self.assertEqual(result['source_coverage']['canvas']['status'], 'empty')
 
     def test_complete_first_selection_can_lose_to_backlist_after_reading_reviews(self):
         store = Store(self.runtime, data_root=self.seed)
@@ -181,7 +259,7 @@ class DistributionEngineTests(unittest.TestCase):
         result = Advisor(store, catalogues, client).run(job, lambda _: None)
         self.assertEqual([r['candidate_id'] for r in result['recommendations']], [w['id'] for w in works[:5]])
         self.assertEqual(catalogues.search.call_args_list[0].kwargs['limit'], 15)
-        client.search_publications.assert_not_called()
+        client.search_publications.assert_called_once()
 
     def test_format_preference_changes_replacement_without_excluding_unknown_lengths(self):
         store = Store(self.runtime, data_root=self.seed)

@@ -613,6 +613,7 @@ class _HistoryRequestPageState extends State<_HistoryRequestPage> {
         ? run['result'] as Map
         : <String, dynamic>{};
     final recs = historyRecommendations(run);
+    final coverage = result['source_coverage'];
     final filters = [
       for (final value in run['filters'] ?? []) adviceFilterLabel('$value'),
       if (run['mode'] == 'absolute') 'Demande à la lettre',
@@ -766,6 +767,30 @@ class _HistoryRequestPageState extends State<_HistoryRequestPage> {
                       cover: widget.cover,
                       recommendationActions: widget.recommendationActions,
                     ),
+                  ),
+                if (coverage is Map && coverage.isNotEmpty)
+                  ExpansionTile(
+                    tilePadding: EdgeInsets.zero,
+                    title: const Text('Sources de la recherche initiale'),
+                    children: [
+                      for (final entry in coverage.entries)
+                        if (entry.value is Map)
+                          ListTile(
+                            title: Text(
+                              catalogueNames[entry.key] ?? '${entry.key}',
+                            ),
+                            subtitle: Text(switch (entry.value['status']) {
+                              'empty' => 'Aucune fiche trouvée',
+                              'unsupported' =>
+                                'Critères de recherche non pris en charge',
+                              'unavailable' => 'Source indisponible',
+                              'partial' =>
+                                "Lecture partielle · Pistes admissibles : ${entry.value['eligible']}",
+                              _ =>
+                                "Fiches trouvées : ${entry.value['found']} · Pistes admissibles : ${entry.value['eligible']}",
+                            }),
+                          ),
+                    ],
                   ),
               ],
             ),

@@ -1,24 +1,28 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+const catalogueNames = {
+  'anilist': 'AniList',
+  'myanimelist': 'MyAnimeList',
+  'mangadex': 'MangaDex',
+  'mangaupdates': 'MangaUpdates',
+  'comix': 'Comix',
+  'tapas': 'Tapas',
+  'canvas': 'WEBTOON CANVAS',
+};
+
 class RecommendationRatings extends StatelessWidget {
   final Map work;
   const RecommendationRatings(this.work, {super.key});
 
   @override
   Widget build(BuildContext context) {
-    const names = {
-      'anilist': 'AniList',
-      'myanimelist': 'MyAnimeList',
-      'comix': 'Comix',
-      'mangaupdates': 'MangaUpdates',
-    };
     final ratings = <String>[];
     for (final source in (work['sources'] as List? ?? []).whereType<Map>()) {
       final rating = source['fields']?['community_rating'];
       if (rating is String && rating.isNotEmpty) {
         ratings.add(
-          '${names[source['catalogue']] ?? source['catalogue']} · $rating',
+          '${catalogueNames[source['catalogue']] ?? source['catalogue']} · $rating',
         );
       }
     }
