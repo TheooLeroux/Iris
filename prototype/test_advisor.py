@@ -483,6 +483,9 @@ class AdvisorTests(unittest.TestCase):
             result = dict(batch, recommendations=batch['recommendations'][:n], reservations=['Recherche partielle'] if n == 1 else [])
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
         client = unittest.mock.Mock()
+        client.review_relationships.side_effect = lambda passages: {'output': [{'type': 'message', 'content': [
+            {'type': 'output_text', 'text': json.dumps({'supported': [i for i, p in enumerate(passages)
+                                                                      if p['citation'] == 'Two women fall in love']})}]}]}
         client.response.side_effect = [
             {'output': [call('set_request', summary=prompt, constraints=constraints), call('local_candidates', query='sorcellerie'),
                         call('catalogue_search', source='anilist', title='', tags=['Yuri', 'Fantasy'], excluded_tags=[],

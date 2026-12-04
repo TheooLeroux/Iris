@@ -59,16 +59,18 @@ class Engine:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source, target)
         self.data_root = library_root
-        self.store = Store(self.runtime, data_root=self.data_root)
+        self.snapshot = library_root / 'last-import.json'
+        snapshot = json.loads(self.snapshot.read_text(encoding='utf-8')) if self.snapshot.exists() else {}
+        self.exported_at = snapshot.get('exported_at')
+        self.store = Store(self.runtime, data_root=self.data_root, library=snapshot.get('rows'))
         self.imported_library = self.store.library
         self.mangatime = MangaTime(database, mangatime_transport)
         self.catalogues = Catalogues(self.store, self.runtime)
         self.jobs = {}
         self.lock = threading.Lock()
-        for run in self.store.history():
-            if run.get('status') == 'running':
-                run.update(status='error', error='Recherche interrompue à la fermeture de l’application.')
-                self.store.save_run(run)
+        for run in self.store.history(status='running'):
+            run.update(status='error', error='Recherche interrompue à la fermeture de l’application.')
+            self.store.save_run(run)
 
     @staticmethod
     def public(job):
@@ -95,7 +97,7 @@ class Engine:
         with self.lock:
             if any(not job.get('saved') for job in self.jobs.values()):
                 raise ValueError('Une recherche est déjà en cours.')
-            library = self.mangatime.library(library if library is not None else self.imported_library)
+            library = self.mangatime.library(library if library is not None else self.imported_library, self.exported_at)
             library = [dict({'note': None, 'note_privee': None, 'listes': [], 'type': None}, **r) for r in library]
             store = Store(self.runtime, library=library, filters=filters, data_root=self.data_root)
             self.store = store
@@ -133,6 +135,10 @@ class Engine:
         query = parse_qs(uri.query)
         if route.startswith('mangatime/'):
             body = body or {}
+            if route == 'mangatime/snapshot':
+                with self.lock:
+                    return {'rows': self.mangatime.library(self.imported_library, self.exported_at),
+                            'exported_at': self.exported_at, 'has_import': self.snapshot.exists() or bool(self.imported_library)}
             if route == 'mangatime/library':
                 rows = body.get('library')
                 if rows is not None:
@@ -140,14 +146,20 @@ class Engine:
                             or not isinstance(r.get('titre'), str) or not r['titre'].strip()
                             or not isinstance(r.get('statut'), str) for r in rows):
                         raise ValueError('Export MangaTime invalide.')
-                    path = self.data_root / 'mangatime-20261119-134639-04c64935.json'
-                    # L'accès à la synchronisation ne remplace jamais la base SQLite.
-                    with self.lock:
-                        temporary = path.with_suffix('.tmp')
-                        temporary.write_text(json.dumps(rows, ensure_ascii=False), encoding='utf-8')
-                        temporary.replace(path)
-                        self.imported_library = rows
-                return self.mangatime.library(self.imported_library)
+                with self.lock:
+                    if rows is not None:
+                        stamp = body.get('exported_at')
+                        if stamp is None:
+                            stamp = self.exported_at if rows == self.imported_library else time.time()
+                        elif type(stamp) not in (int, float) or not 0 < stamp < 1e11:
+                            raise ValueError('Date d’export invalide.')
+                        if (not self.snapshot.exists() or stamp != self.exported_at or rows != self.imported_library) and (
+                                body.get('selected') is True or self.exported_at is None or stamp is not None and stamp >= self.exported_at):
+                            temporary = self.snapshot.with_suffix('.tmp')
+                            temporary.write_text(json.dumps({'exported_at': stamp, 'rows': rows}, ensure_ascii=False), encoding='utf-8')
+                            temporary.replace(self.snapshot)
+                            self.imported_library, self.exported_at = rows, stamp
+                    return self.mangatime.library(self.imported_library, self.exported_at)
             work = body.get('work') or {}
             if route == 'mangatime/state':
                 return self.mangatime.state(work)
@@ -157,6 +169,10 @@ class Engine:
                 return self.mangatime.set_planned(work, body.get('id'), body.get('added'))
         if route == 'history':
             return self.store.history()
+        if route == 'history/index':
+            return self.store.history(compact=True)
+        if route.startswith('history/'):
+            return self.store.history_entry(unquote(route[8:]))
         if route.startswith('cover/'):
             return {'url': self.catalogues.cover_url(unquote(route[6:]))}
         if route == 'reading/search':

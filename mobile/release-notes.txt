@@ -1,2 +1,3 @@
-Quand tu demandes un équivalent, Iris retrouve la fiche du titre cité et explore plusieurs points communs séparément dans les catalogues. Les critères que tu ajoutes, comme une romance GL ou une publication terminée, continuent de guider la sélection.
-Pour justifier une ressemblance, Iris doit désormais citer un passage du synopsis de chaque œuvre.
+Iris approfondit les fiches prometteuses dont le statut, le genre ou la longueur restent à confirmer. Les recommandations GL doivent citer un tag précis ou un passage qui établit la relation.
+La bibliothèque tient compte de la date des exports MangaTime. Si le dossier est indisponible, Iris peut utiliser la dernière copie enregistrée.
+Toutes les recherches sont accessibles dans l’historique. « Où lire » vérifie des liens pour chaque chapitre de la plage demandée. La vérification automatique des mises à jour peut reprendre après une panne réseau.

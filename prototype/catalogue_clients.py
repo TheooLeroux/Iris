@@ -87,7 +87,7 @@ class Catalogues:
             return {''.join(sorted(re.findall(r'\w+', name.casefold()))) for s in work['sources'] for name in s['creators'] if name}
         return bool(aliases(left) & aliases(right) and authors(left) & authors(right))
 
-    def enrich(self, candidate_id, reason, cancel=None):
+    def enrich(self, candidate_id, reason, cancel=None, until=None):
         """Cherche les alias dans les catalogues complémentaires, avec contrôle d'identité."""
         work = self.store.get(candidate_id)
         if not work:
@@ -98,11 +98,14 @@ class Catalogues:
         alternative = next((a for a in titles[1:] if norm(a) != norm(titles[0])), None)
         queries = list(dict.fromkeys([titles[0]] + ([native or alternative] if native or alternative else [])))
         existing = {s['catalogue'] for s in work['sources']}
-        targets = [s for s in ('mangaupdates', 'anilist', 'mangadex') if s not in existing]
+        catalogues = ('anilist', 'mangadex', 'mangaupdates', 'myanimelist') if until else ('mangaupdates', 'anilist', 'mangadex')
+        targets = [s for s in catalogues if s not in existing]
         if not targets:
             targets = ['mangaupdates', 'anilist']
         attempts, confirmed, unconfirmed = [], [], []
         for source in targets:
+            if until and until(work):
+                break
             matched = False
             for title in queries:
                 if cancel is not None and cancel.is_set():

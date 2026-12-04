@@ -69,6 +69,23 @@ void main() {
   }
 
   testWidgets(
+    'Une recherche retrouve aussi un titre au-delà des trente premières demandes',
+    (tester) async {
+      final rows = List.generate(
+        35,
+        (i) => run('$i', 'Demande $i', [
+          'Série $i',
+        ], date: DateTime(2026, 1, i + 1)),
+      );
+      await mount(tester, () async => rows);
+      await tester.enterText(find.byType(TextField), 'Série 0');
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('Demande 0'));
+      expect(find.text('Le bilan de Demande 0.'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'Chaque requête garde sa liste, même pour deux demandes identiques',
     (tester) async {
       await mount(

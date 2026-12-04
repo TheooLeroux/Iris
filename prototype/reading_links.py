@@ -5,6 +5,7 @@ import hashlib
 import time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from itertools import zip_longest
 from decimal import Decimal
 from urllib.parse import urlencode, urlsplit, urldefrag
 from uuid import UUID
@@ -63,9 +64,14 @@ def https_url(value):
     return None
 
 
-def verified_pages(candidates, titles, page_loader=fetch_chapter_page):
-    candidates = candidates[:16]
-    urls = list(dict.fromkeys(row['url'] for row in candidates))[:12]
+def verified_pages(candidates, titles, page_loader=fetch_chapter_page, warnings=None):
+    by_chapter = {}
+    for row in candidates:
+        by_chapter.setdefault(row['chapter'], {})[row['url']] = None
+    ordered = dict.fromkeys(url for group in zip_longest(*by_chapter.values()) for url in group if url)
+    urls = list(ordered)[:max(12, 2 * len(by_chapter))]
+    if warnings is not None and len(urls) < len(ordered):
+        warnings.append('Certains liens alternatifs restent à vérifier. Essaie une plage plus courte pour les examiner.')
     with ThreadPoolExecutor(max_workers=4) as pool:
         pending = {url: pool.submit(page_loader, url) for url in urls}
         for row in candidates:
@@ -81,7 +87,7 @@ def verified_pages(candidates, titles, page_loader=fetch_chapter_page):
                 continue
 
 
-def web_chapters(response, numbers, titles, page_loader=fetch_chapter_page):
+def web_chapters(response, numbers, titles, page_loader=fetch_chapter_page, warnings=None):
     output = response.get('output', [])
     sources = {item.get('url') for call in output if call.get('type') == 'web_search_call'
                for item in call.get('action', {}).get('sources', [])}
@@ -115,7 +121,7 @@ def web_chapters(response, numbers, titles, page_loader=fetch_chapter_page):
         if not isinstance(language, str) or not re.fullmatch(r'[a-z]{2,3}(?:-[a-z]{2,4})?', language.lower()):
             language = '?'
         candidates.append({'url': url, 'chapter': parsed[0], 'language': language.lower()})
-    yield from verified_pages(candidates, titles, page_loader)
+    yield from verified_pages(candidates, titles, page_loader, warnings)
 
 
 def reading_links(catalogues, work_id, chapters, web_search=None, page_loader=fetch_chapter_page):
@@ -180,13 +186,13 @@ def reading_links(catalogues, work_id, chapters, web_search=None, page_loader=fe
             break
     else:
         warnings.append('La recherche atteint sa limite de versions consultables. Essaie une plage plus courte.')
-    for row in verified_pages(external, titles, page_loader):
+    for row in verified_pages(external, titles, page_loader, warnings):
         remember(row)
     if web_search:
         links = attrs.get('links') or {}
         starting_urls = [url for name in ('raw', 'engtl') if (url := https_url(links.get(name)))]
         try:
-            for row in web_chapters(web_search(titles[:24], numbers, starting_urls), numbers, titles, page_loader):
+            for row in web_chapters(web_search(titles[:24], numbers, starting_urls), numbers, titles, page_loader, warnings):
                 remember(row)
         except (OSError, ValueError, KeyError, TypeError):
             warnings.append('La recherche complémentaire n’a pas abouti. Les liens déjà confirmés restent disponibles.')

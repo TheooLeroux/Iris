@@ -7,18 +7,14 @@ import 'package:integration_test/integration_test.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
   testWidgets(
-    'Moteur local, historique et catalogue direct sans PC',
+    'Première installation publique et moteur local',
     (tester) async {
       final engine = IrisEngine();
       final history = await engine.request('history') as List;
-      expect(history, isNotEmpty);
-      expect(history.first['prompt'], isA<String>());
-      expect(await engine.configured(), isA<bool>());
-      final search = await engine.request(
-        'reading/search?title=Genkai%20OL-san%20wa%20Akuyaku%20Reijou-sama%20ni%20Tsukaetai',
-      );
-      expect(search['works'], isNotEmpty);
-      expect(search['works'].first['title'], contains('Genkai'));
+      expect(history, isEmpty);
+      expect(await engine.configured(), isFalse);
+      final library = await engine.request('mangatime/library') as List;
+      expect(library, isEmpty);
 
       await tester.pumpWidget(const ReadingApp());
       await tester.pumpAndSettle();
@@ -36,7 +32,7 @@ void main() {
       expect(find.textContaining('Impossible de charger'), findsNothing);
       await tester.tap(find.text('Bibliothèque').last);
       await tester.pumpAndSettle();
-      expect(find.text('152 titre(s)'), findsOneWidget);
+      expect(find.text('0 titre(s)'), findsOneWidget);
     },
     timeout: const Timeout(Duration(minutes: 3)),
   );

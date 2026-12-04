@@ -81,6 +81,16 @@ jobs:
         run: |
           flutter analyze
           flutter test
+      - name: Autoriser l’émulateur Android à utiliser KVM
+        run: sudo chmod a+rw /dev/kvm
+      - name: Tester la première installation Android
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          working-directory: mobile
+          script: flutter test integration_test/public_install_test.dart -d emulator-5554 --dart-define=IRIS_EXPECTED_VERSION=${{ steps.version.outputs.version }} --dart-define=IRIS_EXPECTED_BUILD=${{ steps.version.outputs.build }}
       - name: Restaurer la clé de signature existante
         if: steps.existing.outputs.published != 'true'
         env:

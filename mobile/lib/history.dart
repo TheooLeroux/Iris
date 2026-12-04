@@ -88,6 +88,7 @@ class HistoryPage extends StatefulWidget {
   final bool active;
   final int revision;
   final Future<List<dynamic>> Function() load;
+  final Future<Map> Function(String id)? loadDetail;
   final Future<String?> Function(List) cover;
   final Widget Function(Map)? recommendationActions;
   const HistoryPage({
@@ -95,6 +96,7 @@ class HistoryPage extends StatefulWidget {
     this.active = true,
     this.revision = 0,
     required this.load,
+    this.loadDetail,
     required this.cover,
     this.recommendationActions,
   });
@@ -106,6 +108,7 @@ class HistoryPage extends StatefulWidget {
 class _HistoryPageState extends State<HistoryPage> {
   final query = TextEditingController();
   List<Map> runs = [];
+  int visibleCount = 30;
   final coverCache = <String, Future<String?>>{};
   bool loading = false, loaded = false;
   String? error;
@@ -174,8 +177,23 @@ class _HistoryPageState extends State<HistoryPage> {
     }
   }
 
-  void _open(Map run, [int? index]) {
+  Future<void> _open(Map run, [int? index]) async {
     FocusManager.instance.primaryFocus?.unfocus();
+    if (widget.loadDetail != null) {
+      try {
+        run = await widget.loadDetail!(run['id'] as String);
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Impossible de charger cette recherche.'),
+            ),
+          );
+        }
+        return;
+      }
+      if (!mounted) return;
+    }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => _HistoryRequestPage(
@@ -202,7 +220,7 @@ class _HistoryPageState extends State<HistoryPage> {
         )
         .toList();
     final groups = <String, List<Map>>{};
-    for (final run in filtered) {
+    for (final run in filtered.take(visibleCount)) {
       groups.putIfAbsent(_day(_created(run)), () => []).add(run);
     }
     final total = runs.fold<int>(
@@ -254,7 +272,7 @@ class _HistoryPageState extends State<HistoryPage> {
               const SizedBox(height: 16),
               TextField(
                 controller: query,
-                onChanged: (_) => setState(() {}),
+                onChanged: (_) => setState(() => visibleCount = 30),
                 style: const TextStyle(fontSize: 14, color: _ink),
                 decoration: InputDecoration(
                   hintText: 'Une demande ou un titre…',
@@ -357,6 +375,11 @@ class _HistoryPageState extends State<HistoryPage> {
                     ),
                   ),
               ],
+              if (filtered.length > visibleCount)
+                TextButton(
+                  onPressed: () => setState(() => visibleCount += 30),
+                  child: const Text('Afficher les recherches précédentes'),
+                ),
             ],
           ),
         ),

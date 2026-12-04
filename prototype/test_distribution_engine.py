@@ -51,6 +51,11 @@ class DistributionEngineTests(unittest.TestCase):
             result = dict(status='recommendation', recommendations=choices, message=message, reservations=['Pour la dernière place.'])
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
         client = Mock()
+        def review(passages):
+            self.assertTrue(all('villainess falls in love with the heroine' in p['citation'] for p in passages))
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text',
+                    'text': json.dumps({'supported': list(range(len(passages)))})}]}]}
+        client.review_relationships.side_effect = review
         client.search_publications.return_value = {'output': [{'type': 'web_search_call', 'status': 'completed'}]}
         catalogues = Mock()
         catalogues.taxonomy.return_value = {'tags': ['Villainess', 'Fantasy', 'Romance']}
@@ -177,14 +182,22 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertFalse(store.eligibility(work, 'discovery')[0])
 
     def test_parallel_sources_replace_one_of_five_even_when_a_catalogue_fails(self):
-        store = Store(self.runtime, data_root=self.seed)
+        store = Store(self.runtime, data_root=self.seed, filters=['finished'])
         works = [store.register(canonical('test', {'id': i, 'title': f'Série {i}', 'chapters': 20,
+                 'status': 'FINISHED' if i < 5 else '', 'creators': ['Créatrice'],
                  'synopsis': 'A friendship grows into a romance. ' * 6})) for i in range(6)]
+        incompatible = store.register(canonical('test', {'id': 42, 'title': 'En cours', 'status': 'RELEASING'}))
         gate = threading.Barrier(7, timeout=5)
         first_done = threading.Event()
         catalogues, client = Mock(), Mock()
         catalogues.taxonomy.return_value = {'tags': ['Romance']}
         catalogues.comparison_searches.return_value = []
+        def verify(wid, reason, cancel, until):
+            self.assertEqual(wid, works[5]['id'])
+            self.assertFalse(until(works[5]))
+            store.register(canonical('other', {'id': 15, 'title': 'Série 5', 'status': 'FINISHED', 'creators': ['Créatrice']}))
+            self.assertTrue(until(works[5]))
+        catalogues.enrich.side_effect = verify
         def find(source, **args):
             gate.wait()
             if source == 'anilist':
@@ -194,7 +207,7 @@ class DistributionEngineTests(unittest.TestCase):
                 raise TimeoutError('Catalogue indisponible')
             if source == 'mangadex':
                 self.assertTrue(first_done.wait(3))
-                return [works[0], works[5]]
+                return [works[0], works[5], incompatible]
             return []
         catalogues.search.side_effect = find
         def web(query, platforms):
@@ -228,13 +241,38 @@ class DistributionEngineTests(unittest.TestCase):
             self.assertIn('Série 5', items[-1]['content'])
             return answer([5, 0, 1, 2, 3])
         client.response.side_effect = respond
-        job = {'prompt': 'Une romance', 'scope': 'discovery', 'count': 5, 'cancel': threading.Event(),
+        job = {'prompt': 'Une romance', 'scope': 'discovery', 'filters': ['finished'], 'count': 5, 'cancel': threading.Event(),
                'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
         with patch('publications.native_search', side_effect=native):
             result = Advisor(store, catalogues, client).run(job, lambda _: None)
         self.assertEqual([r['candidate_id'] for r in result['recommendations']], [works[i]['id'] for i in [5, 0, 1, 2, 3]])
         self.assertEqual(result['source_coverage']['mangadex']['eligible'], 2)
         self.assertEqual(result['source_coverage']['canvas']['status'], 'empty')
+        catalogues.enrich.assert_called_once()
+
+    def test_strict_gl_evidence_belongs_to_the_relationship_check(self):
+        store = Store(self.runtime, data_root=self.seed)
+        work = store.register(canonical('test', {'id': 8, 'title': 'Témoin', 'genres': ['Romance'],
+            'synopsis': 'Un homme retrouve son épouse à la gare.'}))
+        contract = {'constraints': [{'id': 'couple', 'kind': 'topic', 'description': 'Romance GL', 'value': 'Yuri', 'priority': 'strict'}]}
+        def proof(field, quote):
+            return {'field': field, 'quote': quote, 'source_id': work['id']}
+        check = {'constraint_id': 'couple', 'verdict': 'supported', 'explanation': 'GL'}
+        for field, quote in [('genres', 'Romance'), ('synopsis', 'à la gare')]:
+            rec = {'status': 'recommendation', 'fit': 'strong', 'candidate_id': work['id'], 'personal_basis': [],
+                   'evidence': [proof('synopsis', 'son épouse')], 'checks': [dict(check, evidence=[proof(field, quote)])]}
+            self.assertTrue(any('GL' in error for error in validate_result(rec, contract, store, 'discovery', {work['id']})))
+
+    def test_history_index_and_full_entry_after_thirty_searches(self):
+        engine = Engine(self.runtime, self.seed)
+        for i in range(35):
+            engine.store.save_run({'id': str(i), 'prompt': f'Recherche {i}', 'scope': 'discovery', 'status': 'done',
+                                   'result': {'trace': ['détails'], 'work': {'title': f'Titre {i}', 'sources': []}}})
+        index = engine.request('history/index')
+        self.assertEqual(len(index), 35)
+        self.assertEqual(index[-1]['result']['recommendations'][0]['work']['title'], 'Titre 0')
+        self.assertNotIn('trace', index[-1]['result'])
+        self.assertEqual(engine.request('history/0')['result']['trace'], ['détails'])
 
     def test_complete_first_selection_can_lose_to_backlist_after_reading_reviews(self):
         store = Store(self.runtime, data_root=self.seed)
@@ -408,6 +446,18 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertEqual(restarted.store.library, rows)
         restarted.request('mangatime/library', {'library': []})
         self.assertEqual(Engine(self.runtime, self.seed).store.library, [])
+
+    def test_snapshot_uses_export_date_and_resists_an_older_background_sync(self):
+        engine = Engine(self.runtime, self.seed)
+        rows = [{'titre': 'Lecture', 'statut': 'À lire'}]
+        engine.mangatime.save(':lecture', {'id': 'test', 'title': 'Lecture', 'user_related': None}, False)
+        with engine.mangatime.connect() as db:
+            stamp = db.execute('SELECT observed_at FROM mangatime_links').fetchone()[0]
+        self.assertEqual(engine.request('mangatime/library', {'library': rows, 'exported_at': stamp - 5}), [])
+        self.assertEqual(engine.request('mangatime/library', {'library': rows, 'exported_at': stamp + 5}), rows)
+        restarted = Engine(self.runtime, self.seed)
+        self.assertEqual(restarted.request('mangatime/library', {'library': [], 'exported_at': stamp - 5}), rows)
+        self.assertEqual(restarted.request('mangatime/snapshot'), {'rows': rows, 'exported_at': stamp + 5, 'has_import': True})
 
     def test_bad_import_keeps_last_library(self):
         engine = Engine(self.runtime, self.seed)

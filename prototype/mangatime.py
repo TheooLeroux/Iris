@@ -3,6 +3,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from urllib.parse import urlencode
 
@@ -25,6 +26,8 @@ class MangaTime:
         with self.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS mangatime_links '
                        '(work_key TEXT PRIMARY KEY, manga_id TEXT, title TEXT, owned INTEGER, row_json TEXT)')
+            if 'observed_at' not in {r['name'] for r in db.execute('PRAGMA table_info(mangatime_links)')}:
+                db.execute('ALTER TABLE mangatime_links ADD COLUMN observed_at REAL NOT NULL DEFAULT 0')
 
     @contextmanager
     def connect(self):
@@ -91,8 +94,8 @@ class MangaTime:
             'dernier_chapitre_lu': related.get('last_chapter_number'),
             'chapitres_total': data.get('chapters_count'), 'type': None}
         with self.connect() as db:
-            db.execute('INSERT OR REPLACE INTO mangatime_links VALUES(?,?,?,?,?)',
-                       (key, data['id'], data['title'], int(owned), json.dumps(row, ensure_ascii=False)))
+            db.execute('INSERT OR REPLACE INTO mangatime_links(work_key,manga_id,title,owned,row_json,observed_at) VALUES(?,?,?,?,?,?)',
+                       (key, data['id'], data['title'], int(owned), json.dumps(row, ensure_ascii=False), time.time()))
         return {'id': data['id'], 'title': data['title'],
                 'added': bool(related and related['status'] == 4),
                 'can_remove': bool(owned and related and related['status'] == 4),
@@ -143,12 +146,14 @@ class MangaTime:
                 raise ValueError('Modification non confirmée par MangaTime. Actualise son état.')
             return state
 
-    def library(self, rows):
+    def library(self, rows, exported_at=None):
         result = list(rows)
         with self.connect() as db:
             links = db.execute('SELECT * FROM mangatime_links WHERE work_key LIKE ?',
                                (self.account() + ':%',)).fetchall()
         for link in links:
+            if exported_at is not None and link['observed_at'] <= exported_at:
+                continue
             row = json.loads(link['row_json'])
             names = {norm(link['title']), link['work_key'].split(':', 1)[1]}
             if row:

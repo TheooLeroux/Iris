@@ -29,7 +29,7 @@ void main() {
     ) async {
       if (call.method == 'request') {
         final path = (call.arguments as Map)['path'];
-        return jsonEncode({'data': path == 'history' ? [] : library});
+        return jsonEncode({'data': path == 'history/index' ? [] : library});
       }
       return {'configured': false};
     });
@@ -46,6 +46,50 @@ void main() {
       null,
     );
   });
+  testWidgets(
+    'Un dossier indisponible permet un conseil avec le dernier export valide',
+    (tester) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        const MethodChannel('iris/library'),
+        (_) async => {
+          'data': '[]',
+          'checked': 1,
+          'file': 'mangatime-20261204-090000-test.json',
+          'error': 'Dossier indisponible.',
+        },
+      );
+      bool advised = false;
+      messenger.setMockMethodCallHandler(const MethodChannel('iris/engine'), (
+        call,
+      ) async {
+        if (call.method == 'settings') return {'configured': true};
+        final path = (call.arguments as Map)['path'];
+        if (path == 'advise') {
+          advised = true;
+          return jsonEncode({
+            'data': {
+              'status': 'done',
+              'result': {'message': 'Test terminé', 'recommendations': []},
+            },
+          });
+        }
+        return jsonEncode({'data': []});
+      });
+      await tester.pumpWidget(const ReadingApp());
+      await tester.pumpAndSettle();
+      final button = find.text('Trouver ma lecture');
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(advised, isTrue);
+      expect(find.text('Test terminé'), findsOneWidget);
+      Navigator.of(tester.element(find.text('Test terminé'))).pop();
+      await tester.pumpAndSettle();
+    },
+  );
   testWidgets('Conseil compact, historique et bibliothèque MangaTime', (
     tester,
   ) async {

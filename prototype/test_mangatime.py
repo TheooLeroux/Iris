@@ -156,6 +156,16 @@ class MangaTimeTests(unittest.TestCase):
         rows = [{'titre': WORK['title'], 'statut': 'En cours', 'note': 4}]
         self.assertEqual(self.client.library(rows), rows)
 
+    def test_newer_export_supersedes_a_removal_even_after_restart(self):
+        self.add()
+        rows = self.client.library([])
+        self.client.set_planned(WORK, ID, False)
+        with self.client.connect() as db:
+            stamp = db.execute('SELECT observed_at FROM mangatime_links').fetchone()[0]
+        restarted = MangaTime(self.client.database, self.network)
+        self.assertEqual(restarted.library(rows, stamp - 1), [])
+        self.assertEqual(restarted.library(rows, stamp + 1), rows)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -20,7 +20,7 @@ class SuggestionServer extends IrisEngine {
     Duration responseTimeout = const Duration(seconds: 20),
   }) async {
     paths.add(path);
-    if (path == 'history') {
+    if (path == 'history/index') {
       if (offline) throw const FormatException('Serveur indisponible');
       return [
         {
@@ -98,7 +98,7 @@ void main() {
       );
       expect(tester.widget<TextField>(fields.last).focusNode!.hasFocus, isTrue);
       expect(find.byType(ListTile), findsNothing);
-      expect(server.paths, ['history']);
+      expect(server.paths, ['history/index']);
     },
   );
 
@@ -117,7 +117,7 @@ void main() {
       'Solo Leveling',
     );
     expect(tester.widget<TextField>(fields.last).controller!.text, '41');
-    expect(server.paths, ['history']);
+    expect(server.paths, ['history/index']);
     await tester.ensureVisible(find.text('Trouver les chapitres'));
     await tester.tap(find.text('Trouver les chapitres'));
     await tester.pumpAndSettle();
@@ -215,7 +215,7 @@ void main() {
     await tester.enterText(find.byType(TextField).first, 'Solo Leveling');
     await tester.tap(find.byType(FilledButton));
     await tester.pumpAndSettle();
-    expect(server.paths, ['history']);
+    expect(server.paths, ['history/index']);
     expect(
       find.text('Indique le chapitre ou la plage à rechercher.'),
       findsOneWidget,

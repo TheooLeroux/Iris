@@ -99,7 +99,12 @@ class AppUpdates(private val activity: Activity) {
     fun checkForUpdate(force: Boolean): Map<String, Any>? {
         val now = System.currentTimeMillis()
         if (!force && now - prefs.getLong("checked", 0) in 0L until 21600000L) return null
-        prefs.edit().putLong("checked", now).apply()
+        val result = fetchUpdate(force, now)
+        prefs.edit().putLong("checked", System.currentTimeMillis()).apply()
+        return result
+    }
+
+    private fun fetchUpdate(force: Boolean, now: Long): Map<String, Any>? {
         val release = try { json("https://api.github.com/repos/$repository/releases/latest") }
             catch (_: NoRelease) { return null }
         if (release.optBoolean("draft") || release.optBoolean("prerelease")) return null

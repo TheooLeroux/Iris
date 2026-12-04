@@ -82,11 +82,20 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
         if (!await server.configured()) return;
       }
       await sync.refresh();
-      if (sync.error != null) throw FormatException(sync.error!);
-      final result = await server.advise({
-        ...request,
-        if (sync.rows != null) 'library': sync.rows,
-      });
+      if (sync.error != null) {
+        if (!sync.hasImport) throw FormatException(sync.error!);
+        if (!mounted) return;
+        final date = sync.exportDate;
+        final label = date == null
+            ? 'ton dernier export enregistré'
+            : 'ton export du ${MaterialLocalizations.of(context).formatCompactDate(date)}';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Dossier indisponible. Recherche avec $label.'),
+          ),
+        );
+      }
+      final result = await server.advise(request);
       if (!mounted) return;
       await showAdvice(result);
     } catch (e) {
@@ -202,7 +211,10 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
           HistoryPage(
             active: selected == 1,
             revision: historyRevision,
-            load: () async => await server.request('history') as List,
+            load: () async => await server.request('history/index') as List,
+            loadDetail: (id) async =>
+                await server.request('history/${Uri.encodeComponent(id)}')
+                    as Map,
             cover: server.cover,
             recommendationActions: mangaTimeAction,
           ),

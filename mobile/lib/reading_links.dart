@@ -70,7 +70,7 @@ class _ReadingLinksPageState extends State<ReadingLinksPage> {
     if (loadingTitles) return;
     loadingTitles = true;
     try {
-      final rows = await widget.server.request('history') as List;
+      final rows = await widget.server.request('history/index') as List;
       if (mounted) setState(() => savedRuns = rows);
     } catch (_) {
       // Keep library suggestions and any previously loaded recommendations.

@@ -4,7 +4,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import Mock, patch
 from chapter_pages import ChapterPage, has_identity, public_url
-from reading_links import chapter_numbers, reading_links, web_chapters
+from reading_links import chapter_numbers, reading_links, web_chapters, verified_pages
 
 WORK = '5ec0922a-4869-4e6b-a154-2307945cc406'
 CHAPTER = '7c0cde37-9475-4b59-b385-fb4ff08c6ee2'
@@ -25,6 +25,15 @@ def web_response(rows, cited=None):
 
 
 class ChapterPageTests(unittest.TestCase):
+    def test_external_links_cover_all_25_chapters_before_alternatives(self):
+        rows = [{'url': f'https://reader.example/{language}/{i}', 'chapter': str(i)} for i in range(1, 26)
+                for language in ['fr', 'en', 'ja']]
+        warnings = []
+        def load(url):
+            return page('Moonlight Chapter ' + url.split('/')[-1], url=url)
+        found = list(verified_pages(rows, ['Moonlight'], load, warnings))
+        self.assertEqual({row['chapter'] for row in found}, {str(i) for i in range(1, 26)})
+        self.assertTrue(warnings)
     def test_exact_title_number_and_actual_reader_are_required(self):
         self.assertEqual(page().availability(['Moonlight'], '41'), 'reader')
         for title in ['Moonlight Chapter 410', 'Moonlight Chapter 41.5', 'Other Story Chapter 41', 'Moonlight Volume 41', 'Moonlight - 41 chapters']:

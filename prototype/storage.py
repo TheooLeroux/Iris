@@ -105,6 +105,7 @@ class Store:
         validate_filters(filters)
         self.filters = set(filters)
         self.recommended = set()
+        self.verified_relationships = set()
         self.recommended_names = {}
         self.runtime = Path(runtime)
         self.runtime.mkdir(parents=True, exist_ok=True)
@@ -229,10 +230,11 @@ class Store:
         with self.lock:
             return self.works.get(wid)
 
-    def candidates(self, query, scope, limit=12):
+    def candidates(self, query, scope, limit=12, *, allow_missing=False):
         """Rechercher aussi les œuvres publiques déjà découvertes, pas seulement la pile."""
         q = norm(query)
-        works = [w for w in list(self.works.values()) if self.eligibility(w, scope)[0]
+        read_feedback = self.feedback(already_read=True)
+        works = [w for w in list(self.works.values()) if self.eligibility(w, scope, allow_missing=allow_missing, read_feedback=read_feedback)[0]
                  and (not q or q in norm(json.dumps(self.card(w, full=True), ensure_ascii=False)))]
         works.sort(key=lambda w: (bool(q and q in norm(w['title'])), narrative_quality(w)['has_synopsis']), reverse=True)
         seen, result = set(), []
@@ -269,7 +271,7 @@ class Store:
             for name in names - {''}:
                 self.recommended_names.setdefault(name, []).append(authors)
 
-    def eligibility(self, work, scope):
+    def eligibility(self, work, scope, *, allow_missing=False, read_feedback=None):
         sources = work['sources']
         if not work.get('library') and (
                 any(s['id'] in self.library_source_ids for s in sources) or
@@ -286,31 +288,31 @@ class Store:
         publication = {'Terminé':'FINISHED', 'En cours':'RELEASING', 'En pause':'HIATUS'}.get(item.get('statut_publication'))
         if publication:
             statuses.add(publication)
-        if 'finished' in self.filters and statuses != {'FINISHED'}:
+        if 'finished' in self.filters and statuses != {'FINISHED'} and (statuses or not allow_missing):
             return False, 'Publication terminée non confirmée.'
-        if 'ongoing' in self.filters and statuses != {'RELEASING'}:
+        if 'ongoing' in self.filters and statuses != {'RELEASING'} and (statuses or not allow_missing):
             return False, 'Publication en cours non confirmée.'
         counts = [item.get('chapitres_total')] + [s['fields'].get('chapters') for s in sources]
         known = [int(str(n)) for n in counts if str(n).isascii() and str(n).isdigit() and int(n) > 0]
-        if 'long' in self.filters and (not known or min(known) <= 50):
+        if 'long' in self.filters and (min(known) <= 50 if known else not allow_missing):
             return False, 'Plus de 50 chapitres non confirmés.'
-        if 'short' in self.filters and (not known or max(known) > 50):
+        if 'short' in self.filters and (max(known) > 50 if known else not allow_missing):
             return False, 'De 1 à 50 chapitres non confirmés.'
-        if 'very_long' in self.filters and (not known or min(known) <= 100):
+        if 'very_long' in self.filters and (min(known) <= 100 if known else not allow_missing):
             return False, 'Plus de 100 chapitres non confirmés.'
         countries = {s['country'] for s in sources} - {None, '', 'UNKNOWN'}
         for value in self.filters:
-            if value.startswith('country:') and countries != {value.split(':')[1]}:
+            if value.startswith('country:') and countries != {value.split(':')[1]} and (countries or not allow_missing):
                 return False, 'Origine demandée non confirmée.'
         genres = {norm(label) for s in sources for label in s['genres'] + s['tags']}
         for value in self.filters:
-            if value.startswith('genre:') and not genres.intersection(
+            if not allow_missing and value.startswith('genre:') and not genres.intersection(
                     norm(label) for label in GENRES[value.split(':')[1]]):
                 return False, 'Genre demandé non confirmé : ' + GENRES[value.split(':')[1]][0] + '.'
 
         known_ids = {s['id'] for s in work['sources']}
         known_aliases = {norm(a) for s in work['sources'] for a in s['aliases']}
-        for feedback in self.feedback(already_read=True):
+        for feedback in self.feedback(already_read=True) if read_feedback is None else read_feedback:
             if feedback['kind'] != 'already_read':
                 continue
             identity = json.loads(feedback['identity'] or '{}')
@@ -371,10 +373,35 @@ class Store:
 
         self.remember(run)
 
-    def history(self):
+    def history(self, compact=False, status=None):
         with self.connect() as db:
-            rows = db.execute('SELECT data FROM runs ORDER BY created DESC,rowid DESC LIMIT 30').fetchall()
-        return [json.loads(x['data']) for x in rows]
+            runs = (json.loads(row[0]) for row in db.execute('SELECT data FROM runs ORDER BY created DESC,rowid DESC'))
+            if status:
+                runs = (run for run in runs if run.get('status') == status)
+            if not compact:
+                return list(runs)
+            index = []
+            for run in runs:
+                summary = {k: run[k] for k in ('id', 'status', 'prompt', 'created', 'error') if k in run}
+                result = run.get('result') or {}
+                choices = []
+                for rec in result.get('recommendations', [result]):
+                    work = rec.get('work')
+                    if not work:
+                        continue
+                    sources = [{'id': s['id'], 'fields': {k: s.get('fields', {}).get(k) for k in ('title', 'aliases')}}
+                               for s in work.get('sources', []) if s.get('id')]
+                    choices.append({'fit': rec.get('fit'), 'work': {'title': work['title'], 'sources': sources}})
+                summary['result'] = {'message': result.get('message'), 'status': result.get('status'), 'recommendations': choices}
+                index.append(summary)
+            return index
+
+    def history_entry(self, run_id):
+        with self.connect() as db:
+            row = db.execute('SELECT data FROM runs WHERE id=?', (run_id,)).fetchone()
+        if not row:
+            raise ValueError('Recherche introuvable.')
+        return json.loads(row[0])
 
     def add_feedback(self, run_id, candidate, kind, comment):
         work = self.get(candidate)
