@@ -1,6 +1,7 @@
 """Conseiller à outils : Sol interprète, le serveur contrôle identités et preuves."""
 import json
 from concurrent.futures import ThreadPoolExecutor
+from difflib import SequenceMatcher
 from itertools import zip_longest
 import re
 import time
@@ -27,7 +28,7 @@ STRING = {'type': 'string'}
 STRINGS = {'type': 'array', 'items': STRING}
 CONSTRAINT = obj({
     'id': STRING, 'description': STRING, 'user_quote': STRING,
-    'kind': {'type': 'string', 'enum': ['country', 'finished', 'library_scope', 'publication_period', 'setting', 'topic', 'excluded_topic', 'other']},
+    'kind': {'type': 'string', 'enum': ['country', 'finished', 'library_scope', 'publication_period', 'setting', 'topic', 'excluded_topic', 'other', 'similarity']},
     'value': STRING, 'priority': {'type': 'string', 'enum': ['strict', 'core', 'preference']}})
 EVIDENCE = obj({'source_id': STRING, 'field': STRING, 'quote': STRING})
 SINGLE_RESULT = obj({
@@ -65,6 +66,10 @@ def tool(name, description, properties):
 TOOLS = [
     tool('set_request', 'Fixer les critères cités dans la demande. priority suit les définitions des instructions. kind=setting pour le décor, publication_period pour une période de parution demandée (y compris récent), topic pour une relation, un personnage ou un thème. country: KR/JP/CN ; finished: true.', {
         'summary': STRING, 'constraints': {'type': 'array', 'items': CONSTRAINT},
+        'reference': obj({'title_quote': dict(STRING, description='Titre cité mot pour mot pour demander un équivalent. Vide sans comparaison.'),
+                          'catalogue_title': dict(STRING, description='Titre avec orthographe corrigée si nécessaire, sinon identique.'),
+                          'comparison_tags': dict(STRINGS, maxItems=4, description='Plusieurs pistes narratives alternatives en anglais, par importance. Exclure les changements demandés.'),
+                         }),
         'search_tags': {'type': 'array', 'items': STRING, 'maxItems': 5,
                         'description': 'Genres et thèmes publics en anglais pour chercher dans les catalogues. Vide pour une recherche par titre.'},
         'format_preference': {'type': 'string', 'enum': ['prefer_series', 'prefer_one_shots', 'any'],
@@ -90,6 +95,8 @@ INSTRUCTIONS = '''Tu conseilles ce lecteur en français à partir de sa demande 
 
 Comprendre la demande avant de chercher. Appelle set_request en premier. Distingue les éléments qui définissent la lecture (core), les conditions impératives (strict) et les souhaits facultatifs (preference). Cite pour chacun les mots exacts du lecteur. Un thème demandé directement est central même sans le mot « absolument ». « Si possible » indique une préférence. Une exclusion ferme, le périmètre, une origine ou une fin de publication exigées sont stricts. Le périmètre de l’interface s’applique automatiquement. Si le texte le contredit, demande une clarification. Garde les critères initiaux pendant la recherche.
 
+Pour « un équivalent de X mais en Y », renseigne reference. Le moteur crée le critère similarity et lit la fiche de X. Y et les autres conditions explicites gardent leurs propres critères. search_tags contient les thèmes demandés indépendamment de X. Les traits déduits de X sont des pistes alternatives : examine par exemple le renversement d’un trope, le rôle de la protagoniste ou le ressort comique. Retenir une œuvre exige un rapprochement narratif significatif et documenté, même si son intrigue diffère. Pour le check similarity, explique le point commun et une différence utile, et cite les deux synopsis avec leurs identifiants. Si un trait précis est explicitement exigé en plus, crée un autre critère en citant les mots correspondants. Présente uniquement des titres admissibles dans les recommandations et les réserves.
+
 Respecte la portée des mots. Distingue la relation, le monde du récit et ses habitants. « Avec des gens-bêtes » demande leur présence. Une protagoniste identifiée comme telle peut suffire. Exiger une civilisation entière ou un rôle dans le couple ajouterait des conditions. Pour le décor, demande-toi où se déroule concrètement l’histoire et comment ce monde façonne ce que vivent les personnages. Évalue le décor indépendamment de la présence du personnage demandé : son espèce à elle seule ne décrit pas le type d’univers. Pour une demande comme « monde de fantasy » sans autre précision, privilégie le sens d’un monde imaginaire dépaysant. Une ville, une école ou une période moderne peuvent convenir si le récit montre en quoi leur fonctionnement ou leurs enjeux relèvent de ce monde. Si la seule particularité documentée d’une vie scolaire, professionnelle ou urbaine familière est l’espèce des habitants, la correspondance au type d’univers reste incertaine. Approfondis avant de proposer cette variante comme exploration. Adapte cette lecture aux mots du lecteur : une demande de fantasy urbaine ou de quotidien merveilleux peut faire de ce même cadre un excellent choix.
 
 En découverte, consulte local_candidates avec un terme distinctif tel qu’il apparaît dans les fiches, et cherche également dans un catalogue public. Utilise les filtres pour repérer des pistes. S’ils donnent peu de résultats, essaie un synonyme, un autre catalogue ou une combinaison plus large, puis réévalue chaque œuvre avec les critères initiaux. Pour un titre précis, essaie aussi ses alias ou sa traduction. Pour la pile et les reprises, commence par les candidats locaux admissibles. Consulte library_search pour départager les candidats à partir d’œuvres notées. Une entrée À lire renseigne sur la bibliothèque, une pause seule ne renseigne pas sur les goûts. Utilise les retours dans le contexte de leur demande. Le profil personnel ne peut compenser un écart sur un critère central.
@@ -107,7 +114,7 @@ Pour « GL avec magie », évalue séparément la relation GL et la présence de
 
 Utilise les commentaires et notes de la bibliothèque dès le choix des pistes. Compare le rôle du thème dans les synopsis et cite un passage narratif pertinent pour chaque découverte thématique strong. Appuie les affirmations sur l’expérience de lecture sur des avis individuels attribués, y compris les réserves pertinentes. Pour départager des œuvres compatibles, considère aussi community_rating avec le nombre de votes et l’échelle de chaque source. Peu de votes impliquent une forte incertitude. Une note absente est inconnue. La date de publication compte si le lecteur demande une époque.
 
-Retourne le JSON prévu. Pour chaque choix, utilise l’identifiant inspecté, un check par critère et des citations exactes de ses propres sources (source_id, field, quote ; 160 caractères par extrait, 25 mots par source au total). Une preuve library_scope peut rester vide quand le contrôle local confirme l’admissibilité. why_this explique la lecture à partir des faits documentés. Dans personal_basis, attribue un goût précis au lecteur seulement si comment_quote cite ses propres mots dans note_privee et candidate_evidence étaye ce même trait dans la proposition. Une note seule peut aider au classement. Si aucun commentaire pertinent ne permet la comparaison, laisse personal_basis vide et explique seulement en quoi le titre répond à la demande. N’invente aucun fait, preuve ou avantage de lecture. Écris les champs affichés en français en texte simple, sans Markdown. Regroupe les appels indépendants et garde de la place pour la réponse finale.
+Retourne le JSON prévu. Pour chaque choix, utilise l’identifiant inspecté, un check par critère et des citations exactes de ses propres sources et, pour similarity, de la référence (source_id, field, quote ; 160 caractères par extrait, 25 mots par source au total). Une preuve library_scope peut rester vide quand le contrôle local confirme l’admissibilité. why_this explique la lecture à partir des faits documentés. Dans personal_basis, attribue un goût précis au lecteur seulement si comment_quote cite ses propres mots dans note_privee et candidate_evidence étaye ce même trait dans la proposition. Une note seule peut aider au classement. Si aucun commentaire pertinent ne permet la comparaison, laisse personal_basis vide et explique seulement en quoi le titre répond à la demande. N’invente aucun fait, preuve ou avantage de lecture. Écris les champs affichés en français en texte simple, sans Markdown. Regroupe les appels indépendants et garde de la place pour la réponse finale.
 '''
 
 
@@ -202,6 +209,10 @@ def validate_result(result, contract, store, scope, inspected, enriched=None):
     if not eligible:
         errors.append(reason)
     sources = {s['id']: s for s in work['sources']}
+    reference = store.get(contract.get('reference_work_id'))
+    reference_sources = {s['id']: s for s in reference['sources']} if reference else {}
+    if reference and overlaps(work_identity(work), [work_identity(reference)]):
+        errors.append('L’œuvre de référence ne peut pas être son propre équivalent.')
     exploratory = result.get('fit') == 'exploratory'
     enriched = enriched or set()
     quality = narrative_quality(work)
@@ -222,7 +233,15 @@ def validate_result(result, contract, store, scope, inspected, enriched=None):
     if set(checks) != expected_ids:
         errors.append('Tous les critères doivent être évalués, sans ajout.')
     setting = result.get('setting_assessment') or {}
-    evidence = result['evidence'] + [e for c in result['checks'] for e in c['evidence']] + setting.get('evidence', [])
+    evidence = result['evidence'] + setting.get('evidence', [])
+    reference_evidence = []
+    similarity_ids = {c['id'] for c in contract['constraints'] if c['kind'] == 'similarity'}
+    for check in result['checks']:
+        for e in check['evidence']:
+            if check['constraint_id'] in similarity_ids and e['source_id'] in reference_sources and e['field'] == 'synopsis':
+                reference_evidence.append(e)
+            else:
+                evidence.append(e)
     evidence.extend(b['candidate_evidence'] for b in result['personal_basis'] if b.get('candidate_evidence'))
     if (scope == 'discovery' and not exploratory and quality['has_synopsis']
             and any(c['kind'] in ('topic', 'setting') for c in contract['constraints'])
@@ -231,8 +250,8 @@ def validate_result(result, contract, store, scope, inspected, enriched=None):
     if not evidence:
         errors.append('Il manque une preuve issue de la fiche.')
     quoted = {}
-    for e in evidence:
-        source = sources.get(e['source_id'])
+    for e, allowed in [(e, sources) for e in evidence] + [(e, reference_sources) for e in reference_evidence]:
+        source = allowed.get(e['source_id'])
         quote = e['quote'].strip()
         if not source or not quote or len(quote) > 160 or quote not in source['fields'].get(e['field'], ''):
             errors.append('Citation ou source invalide : ' + e['source_id'])
@@ -255,6 +274,10 @@ def validate_result(result, contract, store, scope, inspected, enriched=None):
             errors.append('Critère obligatoire non étayé : ' + c['description'])
         if check['verdict'] == 'supported' and not check['evidence'] and c['kind'] != 'library_scope':
             errors.append('Critère déclaré étayé sans preuve : ' + c['description'])
+        if c['kind'] == 'similarity' and check['verdict'] == 'supported':
+            cited = {e['source_id'] for e in check['evidence'] if e['field'] == 'synopsis'}
+            if not (cited.intersection(reference_sources) and cited.intersection(sources) and check['explanation'].strip()):
+                errors.append('Expliquer la ressemblance et citer les synopsis de la référence et de la proposition.')
         if c['kind'] == 'setting':
             settings.append(check['verdict'])
             if check['verdict'] == 'supported' and not any(e['field'] == 'synopsis' for e in check['evidence']):
@@ -299,6 +322,11 @@ def overlaps(identity, previous):
     ids, names, authors = identity
     return any(ids & other_ids or names & other_names and (authors & other_authors or not authors or not other_authors)
                for other_ids, other_names, other_authors in previous)
+
+
+def theme_key(label):
+    key = norm(label)
+    return 'girlslove' if key in ('yuri', 'shoujoai', 'girlslove', 'gl') else key
 
 
 def validate_advice(result, contract, store, scope, inspected, enriched=None, count=5, mode="guided"):
@@ -382,6 +410,74 @@ class Advisor:
     def __init__(self, store, catalogues, client):
         self.store, self.catalogues, self.client = store, catalogues, client
 
+    def resolve_reference(self, reference, prompt):
+        quote = reference['title_quote'].strip()
+        if not quote or quote not in prompt:
+            raise ValueError('Citer le titre de référence exactement comme dans la demande.')
+        title = reference.get('catalogue_title') or quote
+        if norm(title) != norm(quote) and (len(norm(quote)) < 6 or
+                SequenceMatcher(None, norm(title), norm(quote)).ratio() < 0.85):
+            title = quote
+        def find():
+            for key in dict.fromkeys([norm(quote), norm(title)]):
+                matches = [self.store.get(wid) for wid in sorted(self.store.alias_index.get(key, ()))]
+                if matches:
+                    best = max(matches, key=lambda w: (narrative_quality(w)['has_synopsis'], bool(w['library'])))
+                    if all(overlaps(work_identity(w), [work_identity(best)]) for w in matches):
+                        return best
+                    break
+            return None
+        work = find()
+        for source in ('mangadex', 'anilist'):
+            if work and narrative_quality(work)['has_synopsis']:
+                break
+            try:
+                self.catalogues.search(source, title, [], [], '', False, limit=4)
+            except (OSError, ValueError, RuntimeError):
+                continue
+            work = find()
+        return work
+
+    @staticmethod
+    def prepare_comparison(args, work):
+        reference = args['reference']
+        constraints = args['constraints']
+        quote = reference['title_quote']
+        # A citation of the title alone cannot mandate a specific plot point.
+        kept = []
+        for c in constraints:
+            cited = c['user_quote'].strip()
+            prefix, title, suffix = cited.partition(quote)
+            generic = re.fullmatch(r'(?:(?:je (?:cherche|veux)|une? (?:lecture|série|manga))\s+)*'
+                                   r'(?:(?:une? )?équivalent(?:e)? (?:de|à)|similaire à|comme|dans le (?:même )?(?:style|genre) (?:que|de))?',
+                                   prefix.strip(' «"'), re.I)
+            if c['kind'] == 'similarity' or (title and generic and not suffix.strip(' .!?,«»"')):
+                continue
+            kept.append(c)
+        cid = 'similarity'
+        while any(c['id'] == cid for c in kept):
+            cid += '_'
+        kept.append({'id': cid, 'kind': 'similarity', 'value': work['title'], 'priority': 'core',
+                     'description': 'Un point commun narratif significatif avec ' + work['title'], 'user_quote': quote})
+        args['constraints'] = kept
+        args['reference_work_id'] = work['id']
+        labels = {norm(tag): tag for s in work['sources'] for tag in [*s['tags'], *s['genres']]}
+        axes = [labels[norm(tag)] for tag in reference.get('comparison_tags', []) if norm(tag) in labels]
+        if len(axes) < 2:
+            ranked = sorted(((rank, label) for source in work['sources'] for label, rank in source.get('tag_ranks', {}).items()
+                             if rank >= 75), reverse=True)
+            axes.extend(label for _, label in ranked if label not in axes)
+        args['comparison_tags'] = list(dict.fromkeys(axes))[:3]
+        axes_keys = {theme_key(tag) for tag in axes}
+        explicit = {theme_key(c['value']) for c in kept if c['kind'] in ('topic', 'setting')}
+        args['search_tags'] = [t for t in args.get('search_tags', []) if theme_key(t) not in axes_keys or theme_key(t) in explicit]
+        if any(theme_key(c['user_quote']) == 'girlslove' for c in kept if c['kind'] == 'topic') and not any(
+                theme_key(t) == 'girlslove' for t in args['search_tags']):
+            args['search_tags'].insert(0, 'Yuri')
+        return {'title': work['title'], 'sources': [
+            {'id': s['id'], 'synopsis': s['fields']['synopsis'][:2500], 'tags': s['tags'], 'genres': s['genres']}
+            for s in work['sources'] if s['fields']['synopsis']]}
+
     def lookup_discovery_source(self, source, base, query, keyword, job):
         if job['cancel'].is_set():
             raise Cancelled()
@@ -410,6 +506,38 @@ class Advisor:
             return {'args': args, 'error': works.get('error', 'Recherche indisponible.')}
         return {'args': args, 'works': works}
 
+    def search_comparisons(self, source, base, axes, job):
+        """One source worker explores independent similarities, retaining the reader's filters."""
+        label = {'anilist': 'Yuri', 'myanimelist': 'Girls Love', 'mangadex': "Girls' Love"}
+        vocab = self.catalogues.taxonomy(source) if source in label else None
+        works, tried, issues = {}, [], []
+        attempted = []
+        for axis in [*axes[:3], '']:
+            if job['cancel'].is_set():
+                raise Cancelled()
+            tags = list(base['tags'])
+            if axis and axis not in tags and len(tags) < 5:
+                tags.append(axis)
+            args = dict(base, source=source, tags=tags)
+            if vocab is not None:
+                args = translate_tags(args, vocab, label[source])
+            if args is None or args in attempted:
+                continue
+            attempted.append(args)
+            try:
+                found = self.catalogues.search(**args)
+            except (OSError, ValueError, RuntimeError) as error:
+                issues.append(str(error)[:300])
+                break
+            if isinstance(found, dict):
+                issues.append(found.get('error', 'Recherche indisponible.'))
+                continue
+            tried.append((args, len(found)))
+            works.update((w['id'], w) for w in found)
+        if not tried and not issues:
+            return {'incompatible': True, 'error': 'Filtres incompatibles avec ce catalogue.'}
+        return {'works': list(works.values()), 'searches': tried, 'error': '; '.join(dict.fromkeys(issues)) or None}
+
     def run(self, job, update):
         store = self.store
         contract = None
@@ -427,6 +555,7 @@ class Advisor:
         comparison_ids = []
         compared = False
         review_reports = {}
+        reference_identity = None
         public_scope = job['scope'] in ('discovery', 'unread')
         coverage = {}
         source_candidates = {}
@@ -471,6 +600,8 @@ class Advisor:
                 if work['id'] in listed:
                     continue
                 listed.add(work['id'])
+                if reference_identity and overlaps(work_identity(work), [reference_identity]):
+                    continue
                 allowed, reason = store.eligibility(work, job['scope'])
                 if not allowed:
                     excluded.append({'title': work['title'], 'reason': reason})
@@ -489,16 +620,13 @@ class Advisor:
             return {'candidates': candidates, 'excluded': excluded}
 
         def search_rank(work):
-            def theme(tag):
-                key = norm(tag)
-                return 'girlslove' if key in ('yuri', 'shoujoai', 'girlslove') else key
-            tags = {theme(t) for source in work['sources'] for t in source['tags'] + source['genres']}
-            ranks = {theme(tag): rank for s in work['sources'] for tag, rank in s.get('tag_ranks', {}).items()}
+            tags = {theme_key(t) for source in work['sources'] for t in source['tags'] + source['genres']}
+            ranks = {theme_key(tag): rank for s in work['sources'] for tag, rank in s.get('tag_ranks', {}).items()}
             # A source without tag weights has neutral weight. A low-ranked tag
             # can indicate an incidental theme; the synopsis still decides the fit.
             coverage, relevance = 0, 0
             for args, _ in searches:
-                matched = tags.intersection(theme(t) for t in args.get('tags', []))
+                matched = tags.intersection(theme_key(t) for t in args.get('tags', []))
                 weight = sum(ranks.get(t, 50) - 50 for t in matched)
                 coverage, relevance = max((coverage, relevance), (len(matched), weight))
             # Use community scores only to break ties. Small samples carry less weight.
@@ -508,7 +636,8 @@ class Advisor:
                 if score and int(score[3]) > most_votes:
                     most_votes = int(score[3])
                     rating = (float(score[1]) / int(score[2]) - 0.7) * most_votes / (most_votes + 50)
-            return (-coverage, format_rank(work, contract.get('format_preference', 'prefer_series')),
+            explicit_matches = len(tags.intersection(theme_key(t) for t in contract['search_tags'])) if contract.get('reference_work_id') else 0
+            return (-explicit_matches, -coverage, format_rank(work, contract.get('format_preference', 'prefer_series')),
                     not narrative_quality(work)['has_synopsis'], -relevance, -rating)
 
         def account(response):
@@ -585,6 +714,13 @@ class Advisor:
             nonlocal publication_attempts, public_search_attempted
             base = dict({'title': '', 'tags': [], 'excluded_tags': [], 'country': '', 'finished': False}, **seed)
             filters = job.get('filters', [])
+            comparing = bool(contract.get('reference_work_id'))
+            axes = contract.get('comparison_tags', [])
+            if comparing:
+                base.update(title='', tags=contract.get('search_tags', []))
+                words = [*base['tags'], *axes[:1]]
+                if words:
+                    query, keyword = ' '.join(words), (axes or words)[0]
             base['tags'] = list(dict.fromkeys([*base['tags'], *(GENRES[f[6:]][0] for f in filters if f.startswith('genre:'))]))[:5]
             base['country'] = next((f[8:] for f in filters if f.startswith('country:')), base['country'])
             base.update(finished='finished' in filters or base['finished'], page=1,
@@ -592,7 +728,9 @@ class Advisor:
             update('Recherche parallèle dans les catalogues et les plateformes')
             sources = (*CATALOGUES, *DOMAINS)
             with ThreadPoolExecutor(max_workers=len(sources)) as pool:
-                pending = {source: pool.submit(self.lookup_discovery_source, source, base, query, keyword, job) for source in sources}
+                pending = {source: pool.submit(self.search_comparisons, source, base, axes, job)
+                           if comparing and source in CATALOGUES else
+                           pool.submit(self.lookup_discovery_source, source, base, query, keyword, job) for source in sources}
             if job['cancel'].is_set():
                 raise Cancelled()
             batches = []
@@ -609,6 +747,7 @@ class Advisor:
                     account(batch['response'])
                 if batch.get('args'):
                     searches.append((batch['args'], len(works)))
+                searches.extend(batch.get('searches', []))
                 coverage[source] = {'status': ('partial' if works else 'unavailable') if error else
                                     ('found' if works else 'empty'), 'found': len(works)}
                 if batch.get('incompatible'):
@@ -616,7 +755,9 @@ class Advisor:
                 if error:
                     coverage[source]['reason'] = error
                 trace.append({'tool': 'discovery_source', 'label': 'Recherche dans ' + source,
-                              'arguments': {'source': source}, 'ok': not error, **coverage[source], 'unreadable': batch.get('unreadable', [])})
+                              'arguments': {'source': source}, 'ok': not error, **coverage[source],
+                              'unreadable': batch.get('unreadable', []),
+                              **({'routes': [{'tags': a['tags'], 'found': n} for a, n in batch['searches']]} if 'searches' in batch else {})})
                 batches.append((source, works))
             public_search_attempted = True
             combined, identities = [], []
@@ -742,6 +883,8 @@ class Advisor:
                             ordered = sorted(representatives, key=search_rank) + ordered
                         for work in ordered:
                             identity = work_identity(work)
+                            if reference_identity and overlaps(identity, [reference_identity]):
+                                continue
                             if not overlaps(identity, identities) and store.eligibility(work, job['scope'])[0]:
                                 distinct.append(work)
                                 identities.append(identity)
@@ -864,6 +1007,19 @@ class Advisor:
                         if contract is not None:
                             raise ValueError('Demande déjà définie : ne pas assouplir les critères après recherche.')
                         constraints = args['constraints']
+                        reference = args.get('reference') or {}
+                        reference_card = None
+                        if reference.get('title_quote'):
+                            work = self.resolve_reference(reference, job['prompt'])
+                            if not work or not narrative_quality(work)['has_synopsis']:
+                                return {'status': 'clarification', 'message': 'Quel aspect de « ' + reference['title_quote'] +
+                                        ' » veux-tu retrouver ? Je n’ai pas identifié de synopsis fiable pour comparer les récits.',
+                                        'recommendations': [], 'reservations': [], 'trace': trace, 'contract': args}
+                            reference_card = self.prepare_comparison(args, work)
+                            reference_identity = work_identity(work)
+                            constraints = args['constraints']
+                        elif any(c['kind'] == 'similarity' for c in constraints):
+                            raise ValueError('Renseigner la référence à comparer.')
                         if len({c['id'] for c in constraints}) != len(constraints):
                             raise ValueError('Identifiants de critères dupliqués.')
                         for c in constraints:
@@ -881,6 +1037,8 @@ class Advisor:
                         contract = args
                         job['contract'] = contract
                         output = {'ok': True, 'request': contract}
+                        if reference_card:
+                            output['reference_card'] = reference_card
                     elif name == 'library_search':
                         q = norm(args['query'])
                         works = [w for w in store.works.values() if w['library']]
@@ -910,11 +1068,12 @@ class Advisor:
                         else:
                             public_search_attempted = True
                             output = search_catalogue(args)
-                        if (not sampled and public_scope and args.get('tags') and not args.get('title')
+                        sample_args = next((a for a, _ in searches if a['source'] == 'anilist'), args) if reference_identity else args
+                        if (not sampled and public_scope and sample_args.get('tags') and not sample_args.get('title')
                                 and tool_count < MAX_TOOLS - 2):
                             sampled = True
                             update('Comparaison avec les titres bien notés de plusieurs époques')
-                            output['comparison_samples'] = sample_catalogue(args)
+                            output['comparison_samples'] = sample_catalogue(sample_args)
                     elif name == 'publication_search':
                         if public_scope and not coverage:
                             tags = contract.get('search_tags') or [c['value'] for c in contract['constraints'] if c['kind'] in ('topic', 'setting')]

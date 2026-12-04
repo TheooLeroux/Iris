@@ -1,2 +1,2 @@
-Iris lance la recherche de découvertes en parallèle sur AniList, MangaDex, MyAnimeList, MangaUpdates, Tapas, WEBTOON CANVAS et Comix. Les résultats sont réunis avant le classement, même si une source trouve déjà assez de titres.
-MangaUpdates peut désormais trouver des séries par genre et par catégorie. Dans l’historique, « Sources de la recherche initiale » indique les fiches trouvées, les pistes admissibles et les sources indisponibles.
+Quand tu demandes un équivalent, Iris retrouve la fiche du titre cité et explore plusieurs points communs séparément dans les catalogues. Les critères que tu ajoutes, comme une romance GL ou une publication terminée, continuent de guider la sélection.
+Pour justifier une ressemblance, Iris doit désormais citer un passage du synopsis de chaque œuvre.

@@ -6,7 +6,7 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from agent import Advisor, format_rank, merge_advice
+from agent import Advisor, format_rank, merge_advice, validate_result
 from catalogue_clients import Catalogues
 from mobile_engine import Engine
 from storage import Store, canonical
@@ -80,6 +80,70 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertEqual(engine.request('history'), [])
         self.assertEqual(engine.request('mangatime/library'), [])
 
+    def test_equivalent_uses_independent_routes_and_compares_both_synopses(self):
+        prompt = 'je cherche un équivalent de beware the vilainess mais en gl'
+        filters = ['finished', 'genre:fantasy', 'genre:romance']
+        store = Store(self.runtime, data_root=self.seed, filters=filters)
+        reference = store.register(canonical('fixture', {'id': 'ref', 'title': 'Beware the Villainess!',
+            'synopsis': 'Melissa mocks the rules of the royal court.', 'tags': [{'name': 'Villainess'}, {'name': 'Comedy'}]}))
+        works = [store.register(canonical('fixture', {'id': i, 'title': f'Récit {i}', 'status': 'FINISHED',
+            'genres': ['Fantasy', 'Romance'], 'tags': [{'name': 'Yuri'}, {'name': 'Comedy'}],
+            'synopsis': 'Two princesses satirize courtly etiquette and fall in love. ' * 3})) for i in range(5)]
+        constraints = [{'id': 'gl', 'kind': 'topic', 'value': 'Yuri', 'description': 'Romance GL',
+                        'user_quote': 'gl', 'priority': 'core'},
+                       {'id': 'trope', 'kind': 'topic', 'value': 'Villainess', 'description': 'Refuse son rôle',
+                        'user_quote': 'équivalent de beware the vilainess', 'priority': 'core'}]
+        ref_input = {'title_quote': 'beware the vilainess', 'catalogue_title': 'Beware the Villainess!',
+                     'comparison_tags': ['Villainess', 'Comedy', 'Unverified']}
+        def call(name, **args):
+            return dict(type='function_call', name=name, call_id=name, arguments=json.dumps(args))
+        def evidence(work, field, quote):
+            return {'source_id': work['id'], 'field': field, 'quote': quote}
+        ref_proof = evidence(reference, 'synopsis', 'mocks the rules of the royal court')
+        choices = [{'candidate_id': w['id'], 'status': 'recommendation', 'fit': 'strong', 'personal_basis': [],
+                    'evidence': [], 'checks': [
+                        {'constraint_id': 'gl', 'verdict': 'supported', 'explanation': 'GL', 'evidence': [evidence(w, 'tags', 'Yuri')]},
+                        {'constraint_id': 'similarity', 'verdict': 'supported', 'explanation': 'Même satire des codes de cour.',
+                         'evidence': [ref_proof, evidence(w, 'synopsis', 'satirize courtly etiquette')]}]} for w in works]
+        client, catalogues = Mock(), Mock()
+        catalogues.taxonomy.return_value = {'tags': ['Villainess', 'Comedy', 'Fantasy', 'Romance', "Girls' Love", 'Girls Love', 'Yuri']}
+        catalogues.comparison_searches.return_value = []
+        def search(**args):
+            self.assertTrue(args['finished'])
+            self.assertEqual(args['title'], '')
+            self.assertFalse({'Comedy', 'Villainess'} <= set(args['tags']))
+            return works if args['source'] == 'mangadex' and 'Comedy' in args['tags'] else []
+        catalogues.search.side_effect = search
+        answer = {'status': 'recommendation', 'message': 'Cinq récits', 'reservations': [], 'recommendations': choices}
+        client.response.side_effect = [
+            {'output': [call('set_request', summary=prompt, reference=ref_input, constraints=constraints, search_tags=['Yuri', 'Villainess']),
+                        call('local_candidates', query='absent'), call('catalogue_search', source='anilist', title=reference['title'],
+                        tags=['Villainess', 'Comedy']), *(call('inspect_work', candidate_id=w['id']) for w in works)]},
+            {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(answer)}]}]}]
+        job = {'prompt': prompt, 'scope': 'discovery', 'count': 5, 'mode': 'absolute', 'filters': filters,
+               'cancel': threading.Event(), 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
+        advisor = Advisor(store, catalogues, client)
+        result = advisor.run(job, lambda _: None)
+        self.assertEqual(len(result['recommendations']), 5)
+        contract = result['contract']
+        self.assertEqual(contract['comparison_tags'], ['Villainess', 'Comedy'])
+        self.assertEqual(contract['search_tags'], ['Yuri'])
+        self.assertEqual({(c['id'], c['priority']) for c in contract['constraints']}, {('gl', 'strict'), ('similarity', 'strict')})
+        routes = next(t['routes'] for t in result['trace'] if t['tool'] == 'discovery_source' and t['arguments']['source'] == 'mangadex')
+        self.assertEqual([r['found'] for r in routes], [0, 5, 0])
+        inspected = {w['id'] for w in [*works, reference]}
+        def errors(choice):
+            return validate_result(choice, contract, store, 'discovery', inspected)
+        self.assertFalse(errors(choices[0]))
+        gl, similar = choices[0]['checks']
+        self.assertTrue(errors(dict(choices[0], checks=[dict(gl, evidence=[ref_proof]), similar])))
+        self.assertTrue(errors(dict(choices[0], checks=[gl, dict(similar, evidence=similar['evidence'][1:])])))
+        self.assertTrue(any('propre équivalent' in m for m in errors(dict(choices[0], candidate_id=reference['id']))))
+        explicit = dict(constraints[1], user_quote='une méchante qui refuse son rôle')
+        request = dict(reference=ref_input, constraints=[*constraints, explicit])
+        advisor.prepare_comparison(request, reference)
+        self.assertIn(explicit, request['constraints'])
+
     def test_mangaupdates_searches_genre_and_category_then_preserves_filters_on_fallback(self):
         store = Store(self.runtime, data_root=self.seed)
         catalogues = Catalogues(store, self.runtime)
@@ -95,6 +159,22 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertEqual(requests[0]['category'], ['Villainess'])
         self.assertEqual(requests[1], {'genre': ['Yuri', 'Fantasy'], 'type': ['Manhua'], 'orderby': 'rating',
                                        'exclude_genre': ['Horror'], 'perpage': 3, 'filter': 'completed'})
+
+    def test_reference_lookup_accepts_an_exact_alias_even_outside_requested_filters(self):
+        store = Store(self.runtime, data_root=self.seed, filters=['finished'])
+        catalogues, client = Mock(), Mock()
+        def find(source, title, tags, excluded_tags, country, finished, limit):
+            self.assertFalse(finished)
+            self.assertEqual(title, 'Série citée')
+            store.register(canonical(source, {'id': 'near', 'title': 'Série citée II', 'synopsis': 'Une suite.'}))
+            if source == 'anilist':
+                store.register(canonical(source, {'id': 'original', 'title': 'Titre original', 'aliases': [title],
+                                                   'status': 'RELEASING', 'synopsis': 'Un récit de cour.'}))
+        catalogues.search.side_effect = find
+        ref = {'title_quote': 'Série citée', 'catalogue_title': 'Titre entièrement différent'}
+        work = Advisor(store, catalogues, client).resolve_reference(ref, 'Comme Série citée')
+        self.assertEqual(work['title'], 'Titre original')
+        self.assertFalse(store.eligibility(work, 'discovery')[0])
 
     def test_parallel_sources_replace_one_of_five_even_when_a_catalogue_fails(self):
         store = Store(self.runtime, data_root=self.seed)
