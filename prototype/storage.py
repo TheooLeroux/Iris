@@ -86,6 +86,7 @@ def canonical(source, row):
         'publication_details': clean(row.get('status')),
         'chapters': str(row.get('chapters') or ''),
         'format': row.get('format') or '',
+        'publication_year': str(row.get('year') or ''),
     }
     if row.get('rating'):
         fields['community_rating'] = row['rating']

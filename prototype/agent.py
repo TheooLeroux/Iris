@@ -1,5 +1,6 @@
 """Conseiller à outils : Sol interprète, le serveur contrôle identités et preuves."""
 import json
+from itertools import zip_longest
 import re
 import time
 import urllib.error
@@ -25,7 +26,7 @@ STRING = {'type': 'string'}
 STRINGS = {'type': 'array', 'items': STRING}
 CONSTRAINT = obj({
     'id': STRING, 'description': STRING, 'user_quote': STRING,
-    'kind': {'type': 'string', 'enum': ['country', 'finished', 'library_scope', 'setting', 'topic', 'excluded_topic', 'other']},
+    'kind': {'type': 'string', 'enum': ['country', 'finished', 'library_scope', 'publication_period', 'setting', 'topic', 'excluded_topic', 'other']},
     'value': STRING, 'priority': {'type': 'string', 'enum': ['strict', 'core', 'preference']}})
 EVIDENCE = obj({'source_id': STRING, 'field': STRING, 'quote': STRING})
 SINGLE_RESULT = obj({
@@ -61,7 +62,7 @@ def tool(name, description, properties):
 
 
 TOOLS = [
-    tool('set_request', 'Fixer les critères cités dans la demande. priority suit les définitions des instructions. kind=setting pour le décor, topic pour une relation, un personnage ou un thème. country: KR/JP/CN ; finished: true.', {
+    tool('set_request', 'Fixer les critères cités dans la demande. priority suit les définitions des instructions. kind=setting pour le décor, publication_period pour une période de parution demandée (y compris récent), topic pour une relation, un personnage ou un thème. country: KR/JP/CN ; finished: true.', {
         'summary': STRING, 'constraints': {'type': 'array', 'items': CONSTRAINT},
         'format_preference': {'type': 'string', 'enum': ['prefer_series', 'prefer_one_shots', 'any'],
                               'description': 'prefer_series par défaut, prefer_one_shots si demandés, any si le lecteur accepte explicitement les deux.'}}),
@@ -101,7 +102,7 @@ En découverte, emploie publication_search dès le premier lot de recherches pou
 
 Pour « GL avec magie », évalue séparément la relation GL et la présence de magie. Des sorcières ou une école de magie sont des pistes de recherche, jamais des conditions supplémentaires. La magie peut être indépendante de la romance. Applique ce principe à toute combinaison de thèmes. Pour les jugements de qualité, distingue les faits de la fiche, les appréciations des lecteurs et ton interprétation.
 
-Utilise les commentaires et notes de la bibliothèque dès le choix des pistes. Pour départager des œuvres compatibles, considère aussi community_rating avec le nombre de votes et l’échelle de chaque source. Peu de votes impliquent une forte incertitude. Une note absente est inconnue.
+Utilise les commentaires et notes de la bibliothèque dès le choix des pistes. Compare le rôle du thème dans les synopsis et cite un passage narratif pertinent pour chaque découverte thématique strong. Appuie les affirmations sur l’expérience de lecture sur des avis individuels attribués, y compris les réserves pertinentes. Pour départager des œuvres compatibles, considère aussi community_rating avec le nombre de votes et l’échelle de chaque source. Peu de votes impliquent une forte incertitude. Une note absente est inconnue. La date de publication compte si le lecteur demande une époque.
 
 Retourne le JSON prévu. Pour chaque choix, utilise l’identifiant inspecté, un check par critère et des citations exactes de ses propres sources (source_id, field, quote ; 160 caractères par extrait, 25 mots par source au total). Une preuve library_scope peut rester vide quand le contrôle local confirme l’admissibilité. why_this explique la lecture à partir des faits documentés. Dans personal_basis, attribue un goût précis au lecteur seulement si comment_quote cite ses propres mots dans note_privee et candidate_evidence étaye ce même trait dans la proposition. Une note seule peut aider au classement. Si aucun commentaire pertinent ne permet la comparaison, laisse personal_basis vide et explique seulement en quoi le titre répond à la demande. N’invente aucun fait, preuve ou avantage de lecture. Écris les champs affichés en français en texte simple, sans Markdown. Regroupe les appels indépendants et garde de la place pour la réponse finale.
 '''
@@ -220,6 +221,10 @@ def validate_result(result, contract, store, scope, inspected, enriched=None):
     setting = result.get('setting_assessment') or {}
     evidence = result['evidence'] + [e for c in result['checks'] for e in c['evidence']] + setting.get('evidence', [])
     evidence.extend(b['candidate_evidence'] for b in result['personal_basis'] if b.get('candidate_evidence'))
+    if (scope == 'discovery' and not exploratory and quality['has_synopsis']
+            and any(c['kind'] in ('topic', 'setting') for c in contract['constraints'])
+            and not any(e['field'] == 'synopsis' for e in evidence)):
+        errors.append('Pour justifier cette lecture, citer un passage du synopsis pertinent pour la demande.')
     if not evidence:
         errors.append('Il manque une preuve issue de la fiche.')
     quoted = {}
@@ -337,14 +342,15 @@ def format_rank(work, preference):
     return 0 if single == (preference == 'prefer_one_shots') else 2
 
 
-def merge_advice(saved, reply, contract, store, scope, inspected, enriched, count, mode):
+def merge_advice(saved, reply, contract, store, scope, inspected, enriched, count, mode, ranked_reply=False):
     """A follow-up may contain just the additions, or repeat the full selection."""
     additions = reply['recommendations'] if reply['status'] == 'recommendation' else []
     saved_ids = {r['candidate_id'] for r in saved['recommendations']}
-    complete_reply = saved_ids.issubset({r['candidate_id'] for r in additions})
+    complete_reply = saved_ids.issubset({r['candidate_id'] for r in additions}) or (ranked_reply and len(additions) == count)
     choices = additions + saved['recommendations'] if complete_reply else saved['recommendations'] + additions
     # Stable order preserves the ranking within each group. A stronger choice gets priority over an exploration.
     choices.sort(key=lambda r: (r.get('fit') == 'exploratory',
+                                0 if ranked_reply and complete_reply else
                                 format_rank(store.get(r['candidate_id']), contract.get('format_preference', 'prefer_series'))))
     result = {'status': 'recommendation', 'recommendations': [],
               'reservations': ['La recherche n’a pas permis de valider davantage de titres distincts.']}
@@ -386,6 +392,10 @@ class Advisor:
         seen_candidates = {}
         partial = None
         reconsidered = set()
+        sampled = False
+        comparison_ids = []
+        compared = False
+        review_reports = {}
         count = job.get('count', 5)
         mode = job.get('mode', 'guided')
         publication_attempts = 0
@@ -435,7 +445,7 @@ class Advisor:
                     sources = []
                     for source in work['sources']:
                         summary = {'catalogue': source['catalogue']}
-                        for field in ('genres', 'tags', 'tag_relevance', 'synopsis', 'country', 'status', 'chapters', 'format', 'community_rating'):
+                        for field in ('genres', 'tags', 'tag_relevance', 'synopsis', 'country', 'status', 'chapters', 'format', 'community_rating', 'publication_year'):
                             if value := source['fields'].get(field):
                                 summary[field] = value[:240]
                         sources.append(summary)
@@ -475,6 +485,41 @@ class Advisor:
             job['web_search_calls'] = job.get('web_search_calls', 0) + web_calls
             job['cost_usd'] = round(job['input_tokens'] * INPUT_PRICE + job['output_tokens'] * OUTPUT_PRICE
                                     + job['web_search_calls'] * 0.01, 6)
+
+        def sample_catalogue(args):
+            nonlocal tool_count
+            samples = []
+            periods = any(c['kind'] == 'publication_period' for c in contract['constraints'])
+            try:
+                for query in self.catalogues.comparison_searches(args, not periods):
+                    if job['cancel'].is_set():
+                        raise Cancelled()
+                    if tool_count >= MAX_TOOLS - 2:
+                        break
+                    tool_count += 1
+                    try:
+                        works = self.catalogues.search(**query)
+                        batch = works if isinstance(works, dict) else shortlist(works, False)
+                    except (OSError, ValueError, RuntimeError) as error:
+                        batch = {'error': str(error)[:300]}
+                    candidates = batch.get('candidates', [])
+                    samples.append({'before_year': query.get('before_year'), 'candidates': candidates[:4]})
+                    comparison_ids[:0] = [c['id'] for c in candidates]
+                    trace.append({'tool': 'catalogue_search', 'label': 'Comparaison par note et période de parution',
+                                  'arguments': query, 'ok': 'error' not in batch, 'eligible': len(candidates),
+                                  'error': batch.get('error')})
+            except (OSError, ValueError, RuntimeError) as error:
+                samples.append({'error': str(error)[:300]})
+            return samples
+
+        def read_reviews(work):
+            wid = work['id']
+            if wid not in review_reports:
+                try:
+                    review_reports[wid] = self.catalogues.reader_reviews(wid)
+                except (OSError, ValueError, RuntimeError) as error:
+                    review_reports[wid] = {'error': str(error)[:300]}
+            return review_reports[wid]
 
         def search_publications(query, platforms, keyword, new_only=False):
             nonlocal publication_attempts, public_search_attempted
@@ -542,7 +587,8 @@ class Advisor:
                     result = partial
                     break
                 if partial is not None:
-                    result = merge_advice(partial, result, contract, store, job['scope'], inspected, enriched, count, mode)
+                    result = merge_advice(partial, result, contract, store, job['scope'], inspected, enriched, count, mode,
+                                          ranked_reply=compared)
                 errors = ['La demande doit être explicitée avec set_request.'] if contract is None else validate_advice(result, contract, store, job['scope'], inspected, enriched, count, mode)
                 chosen = [store.get(r['candidate_id']) for r in result['recommendations']]
                 discovery = job['scope'] == 'discovery' and result['status'] != 'clarification'
@@ -566,15 +612,27 @@ class Advisor:
                 preference = (contract or {}).get('format_preference', 'prefer_series')
                 missing = count - len(result['recommendations'])
                 replaceable = sum(format_rank(w, preference) == 2 for w in chosen)
-                if (discovery and not errors and (missing or replaceable)
+                quality_pass = bool(chosen and not compared)
+                if (discovery and not errors and (missing or replaceable or quality_pass)
                         and turn < MAX_TURNS - 1 and job['cost_usd'] < 0.48):
                     partial = result
-                    target = min(10, max(2, 2 * (missing + replaceable)))
+                    if quality_pass:
+                        compared = True
+                    target = min(10, max(2, min(count, 4) if quality_pass else 0, 2 * (missing + replaceable)))
                     def unexamined():
-                        pending = (store.get(wid) for wid in seen_candidates if wid not in inspected and wid not in reconsidered)
+                        pending = (store.get(wid) for wid in seen_candidates
+                                   if (quality_pass or wid not in inspected) and wid not in reconsidered)
                         identities = [work_identity(w) for w in chosen]
                         distinct = []
-                        for work in sorted(pending, key=search_rank):
+                        ordered = sorted(pending, key=search_rank)
+                        # Give the best challenger from the independent sample a hearing.
+                        # The publication date gives no bonus in the final ranking.
+                        if quality_pass and comparison_ids:
+                            challenger = next((w for wid in comparison_ids for w in ordered if w['id'] == wid
+                                               and not overlaps(work_identity(w), identities)), None)
+                            if challenger:
+                                ordered = [challenger, *ordered]
+                        for work in ordered:
                             identity = work_identity(work)
                             if not overlaps(identity, identities) and store.eligibility(work, job['scope'])[0]:
                                 distinct.append(work)
@@ -584,7 +642,7 @@ class Advisor:
                     # correction or enrichment; the final review itself needs no tool call.
                     attempts = 0
                     plan = further_searches(list(searches), self.catalogues.taxonomy) if searches else iter(())
-                    while (sum(format_rank(w, preference) != 2 for w in unexamined()) < target
+                    while ((missing or replaceable) and sum(format_rank(w, preference) != 2 for w in unexamined()) < target
                            and tool_count < MAX_TOOLS - 2 and attempts < 5):
                         args = next(plan, None)
                         if args is None:
@@ -622,14 +680,38 @@ class Advisor:
                                       'seconds': round(time.monotonic() - start, 1), 'new_candidates': len(extra.get('candidates', [])),
                                       'ok': 'error' not in extra, 'error': extra.get('error') or extra.get('web_error'),
                                       'unreadable': extra.get('unreadable', [])})
+                    opponents = unexamined()[:min(target, 6)]
+                    reviewed = False
+                    if quality_pass:
+                        # Interleave finalists and challengers so both receive review evidence.
+                        eligible_reviews = [w['id'] for pair in zip_longest(chosen, opponents) for w in pair
+                                            if w and any(s['catalogue'] in ('anilist', 'myanimelist') for s in w['sources'])][:4]
+                        needed = [wid for wid in eligible_reviews if wid not in review_reports]
+                        if needed and tool_count < MAX_TOOLS:
+                            if job['cancel'].is_set():
+                                raise Cancelled()
+                            tool_count += 1
+                            try:
+                                review_reports.update(self.catalogues.reviews_for_comparison(needed))
+                            except (OSError, ValueError, RuntimeError) as error:
+                                review_reports.update({wid: {'error': str(error)[:300]} for wid in needed})
+                        for wid in eligible_reviews:
+                            if wid not in review_reports:
+                                continue
+                            report = review_reports[wid]
+                            has_reviews = bool(report.get('fields'))
+                            reviewed |= has_reviews
+                            trace.append({'tool': 'reader_reviews', 'label': 'Comparaison des avis de lecteurs',
+                                          'arguments': {'candidate_id': wid}, 'ok': 'error' not in report,
+                                          'with_reviews': has_reviews, 'error': report.get('error')})
                     fresh = []
-                    for work in unexamined()[:min(target, 6)]:
+                    for work in (chosen if quality_pass and (opponents or reviewed) else []) + opponents:
                         card = store.card(work, full=True)
                         # Send inspectable evidence in one batch, including source IDs.
                         # A thin record still goes through the normal enrichment path.
                         card['needs_enrichment'] = narrative_quality(work)['needs_enrichment']
                         for source in card['sources']:
-                            source['fields']['synopsis'] = source['fields']['synopsis'][:1400]
+                            source['fields']['synopsis'] = source['fields']['synopsis'][:3500]
                         if not card['needs_enrichment']:
                             inspected.add(work['id'])
                         reconsidered.add(work['id'])
@@ -638,8 +720,12 @@ class Advisor:
                         trace.append({'tool': 'candidate_review', 'label': 'Comparaison des pistes supplémentaires',
                                       'ok': True, 'reviewed': len(fresh), 'missing': missing})
                         kept = [r['candidate_id'] for r in partial['recommendations']]
-                        items.append({'role': 'user', 'content': f'Le moteur conserve {len(kept)} choix sur {count} : {kept}. '
-                                      'Évalue ces autres fiches, y compris leurs preuves. Rends les meilleurs ajouts ou remplacements. '
+                        items.append({'role': 'user', 'content': f'Sélection provisoire de {len(kept)} choix sur {count} : {kept}. '
+                                      'Compare les synopsis au besoin précis et aux goûts documentés du lecteur. '
+                                      'Évalue si le thème est central ou accessoire. Utilise les avis individuels disponibles pour '
+                                      'le rythme, les forces et les faiblesses. Attribue tout jugement emprunté à son avis exact. '
+                                      'Une absence d’avis est neutre. Garde ou remplace chaque choix selon les preuves. '
+                                      'Renvoie la liste complète classée, en citant dans chaque choix le passage narratif pertinent. '
                                       'Les fiches avec needs_enrichment=false sont déjà inspectées. Pour les autres, appelle inspect_work. '
                                       + json.dumps(fresh, ensure_ascii=False)})
                         continue
@@ -710,10 +796,18 @@ class Advisor:
                     elif name == 'catalogue_search':
                         public_search_attempted = True
                         output = search_catalogue(args)
+                        if (not sampled and job['scope'] == 'discovery' and args.get('tags') and not args.get('title')
+                                and tool_count < MAX_TOOLS - 2):
+                            sampled = True
+                            update('Comparaison avec les titres bien notés de plusieurs époques')
+                            output['comparison_samples'] = sample_catalogue(args)
                     elif name == 'publication_search':
                         output = search_publications(**args)
                     elif name == 'reader_reviews':
-                        output = self.catalogues.reader_reviews(args['candidate_id'])
+                        work = store.get(args['candidate_id'])
+                        if not work:
+                            raise ValueError('Identifiant inconnu.')
+                        output = read_reviews(work)
                     elif name == 'inspect_work':
                         work = store.get(args['candidate_id'])
                         if not work:
@@ -771,6 +865,8 @@ class Advisor:
             for entry in trace:
                 if entry['tool'] == 'publication_search':
                     attempts.update(entry['arguments'].get('platforms', []))
+                elif entry['tool'] == 'catalogue_search':
+                    attempts.add(entry['arguments']['source'])
             summary = f'Sélection de {retained} sur {count}. Nombre de fiches examinées : {len(inspected)}.'
             if attempts:
                 summary += ' Sources interrogées : ' + ', '.join(sorted(attempts)) + '.'

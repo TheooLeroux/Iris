@@ -468,6 +468,8 @@ class AdvisorTests(unittest.TestCase):
                                 for key, quote in [('gl', 'Two women fall in love'), ('magic', 'witches teaching magic')]]
         catalogues = unittest.mock.Mock()
         catalogues.taxonomy.return_value = {'tags': ['Girls Love', 'Fantasy']}
+        catalogues.comparison_searches.return_value = []
+        catalogues.reviews_for_comparison.return_value = {}
         def find(**args):
             if args['source'] == 'myanimelist':
                 raise TimeoutError('indisponible')

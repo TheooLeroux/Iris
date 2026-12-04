@@ -52,6 +52,8 @@ class DistributionEngineTests(unittest.TestCase):
         client = Mock()
         catalogues = Mock()
         catalogues.taxonomy.return_value = {'tags': []}
+        catalogues.comparison_searches.return_value = []
+        catalogues.reviews_for_comparison.return_value = {}
         catalogues.search.return_value = works[:4]
         client.response.side_effect = [
             {'output': [tool('set_request', summary=prompt, constraints=constraints),
@@ -76,6 +78,58 @@ class DistributionEngineTests(unittest.TestCase):
         self.assertEqual(engine.request('history'), [])
         self.assertEqual(engine.request('mangatime/library'), [])
 
+    def test_complete_first_selection_can_lose_to_backlist_after_reading_reviews(self):
+        store = Store(self.runtime, data_root=self.seed)
+        catalogues, client = Catalogues(store, self.runtime), Mock()
+        def manga(key, year, synopsis):
+            return {'id': key, 'startDate': {'year': year}, 'title': {'english': f'Roman {key}'},
+                    'siteUrl': f'https://anilist.co/manga/{key}', 'genres': ['Romance'], 'chapters': 30,
+                    'description': synopsis * 5}
+        recent = manga(41, 2025, 'Two strangers fall in love over one summer. ')
+        older = manga(82, 2004, 'Two rivals grow closer over many winters. ')
+        reviews = {'41': 'The relationship moves quickly.', '82': 'The gradual change feels earned.'}
+        def fetch(source, url, payload=None, ttl=0):
+            query = payload['query']
+            if 'GenreCollection' in query:
+                return {'data': {'GenreCollection': ['Romance'], 'MediaTagCollection': []}}
+            if 'reviews(' in query:
+                self.assertEqual(payload['variables']['ids'], [41, 82])
+                nodes = [{'id': key, 'reviews': {'nodes': [{'id': key, 'summary': '', 'body': reviews[str(key)],
+                                                            'siteUrl': f'https://anilist.co/review/{key}'}]}} for key in (82, 41)]
+                return {'data': {'Page': {'media': nodes}}}
+            rows = [older] if 'startDate_lesser' in query else [recent]
+            return {'data': {'Page': {'media': rows}}}
+        def call(name, **args):
+            return {'type': 'function_call', 'name': name, 'call_id': name, 'arguments': json.dumps(args)}
+        def answer(key, quote):
+            item = {'candidate_id': f'anilist:{key}', 'fit': 'strong', 'checks': [], 'personal_basis': [],
+                    'evidence': [{'source_id': f'anilist:{key}', 'field': 'synopsis', 'quote': quote}]}
+            if key == 82:
+                item['evidence'].append({'source_id': 'anilist:82', 'field': 'reader_review_82', 'quote': reviews['82']})
+            result = {'status': 'recommendation', 'recommendations': [item], 'message': 'Mon choix', 'reservations': []}
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
+        def reply(items, context, final_only=False):
+            if client.response.call_count == 1:
+                return {'output': [call('set_request', summary='romance', constraints=[]), call('local_candidates', query='rivals'),
+                                   call('catalogue_search', source='anilist', title='', tags=['Romance'], excluded_tags=[],
+                                        country='', finished=False), call('inspect_work', candidate_id='anilist:41')]}
+            if client.response.call_count == 2:
+                return answer(41, 'fall in love')
+            for passage in ('many winters', 'one summer', *reviews.values()):
+                self.assertIn(passage, items[-1]['content'])
+            return answer(82, 'grow closer over many winters')
+        client.response.side_effect = reply
+        job = {'prompt': 'Une romance', 'scope': 'discovery', 'count': 1, 'cancel': threading.Event(),
+               'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0}
+        with patch.object(catalogues, 'fetch', side_effect=fetch):
+            result = Advisor(store, catalogues, client).run(job, lambda _: None)
+            any_year = list(catalogues.comparison_searches({'tags': ['Romance']}, include_backlist=False))
+            self.assertTrue(all('before_year' not in q for q in any_year))
+        winner, = result['recommendations']
+        self.assertEqual(winner['candidate_id'], 'anilist:82')
+        self.assertEqual(winner['work']['sources'][0]['fields']['publication_year'], '2004')
+        self.assertEqual(winner['work']['sources'][0]['fields']['reader_review_82_url'], 'https://anilist.co/review/82')
+
     def test_two_choices_expand_across_catalogues_to_five_verified_series(self):
         store = Store(self.runtime, data_root=self.seed)
         works = [store.register(canonical('test', {
@@ -90,13 +144,15 @@ class DistributionEngineTests(unittest.TestCase):
         def call(name, **args):
             return {'type': 'function_call', 'name': name, 'call_id': name, 'arguments': json.dumps(args)}
         def answer(indices):
-            choices = [{'candidate_id': works[n]['id'], 'fit': 'strong', 'personal_basis': [], 'evidence': [],
+            choices = [{'candidate_id': works[n]['id'], 'fit': 'strong', 'personal_basis': [], 'evidence': [
+                        {'source_id': works[n]['id'], 'field': 'synopsis', 'quote': 'A villainess falls in love with the heroine.'}],
                         'checks': [{'constraint_id': c['id'], 'verdict': 'supported', 'evidence': [
                             {'source_id': works[n]['id'], 'field': 'tags', 'quote': c['value']}]} for c in constraints]}
                        for n in indices]
             body = {'status': 'recommendation', 'recommendations': choices, 'message': 'Choix', 'reservations': ['Partiel']}
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(body)}]}]}
         catalogues, client = Mock(), Mock()
+        catalogues.comparison_searches.return_value = []
         catalogues.taxonomy.side_effect = lambda name: {'tags': ['Girls Love'] if name == 'myanimelist' else ["Girls' Love", 'Villainess']}
         def search(**args):
             if args['source'] == 'anilist' and len(args['tags']) == 2:

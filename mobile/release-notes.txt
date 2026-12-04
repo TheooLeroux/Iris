@@ -1,3 +1,2 @@
-Pour une demande de plusieurs lectures, Iris compare davantage de fiches et adapte les thèmes de recherche au vocabulaire de chaque catalogue.
-À pertinence comparable, Iris privilégie les séries à plusieurs chapitres. Une demande de one-shots inverse cette préférence.
-Si la sélection reste incomplète, le conseil indique les sources interrogées et le nombre de fiches examinées.
+Pour les recherches par thème, Iris examine aussi les œuvres bien notées de plusieurs époques, dont les séries plus anciennes quand la demande laisse le choix de la période.
+Même une première sélection complète peut être reclassée après comparaison des synopsis et des avis disponibles. Les découvertes thématiques présentées comme bien étayées doivent citer le synopsis.

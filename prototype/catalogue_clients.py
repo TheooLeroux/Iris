@@ -7,12 +7,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from storage import RUNTIME, canonical, norm, narrative_quality
 
-FIELDS = '''id format title{romaji english native} synonyms countryOfOrigin status chapters genres
+FIELDS = '''id format startDate{year} title{romaji english native} synonyms countryOfOrigin status chapters genres
 averageScore stats{scoreDistribution{amount}}
 tags{name rank isMediaSpoiler isGeneralSpoiler} description(asHtml:false) siteUrl
 staff(perPage:8){edges{node{name{full}}}}'''
+
+
+def translate_tags(request, vocab, gl_label):
+    known = {norm(t): t for t in [*vocab.get('genres', []), *vocab['tags']]}
+    translated = dict(request)
+    for field in ('tags', 'excluded_tags'):
+        labels = [gl_label if norm(t) in ('yuri', 'girlslove', 'shoujoai') else t for t in request.get(field, [])]
+        translated[field] = [known[norm(t)] for t in labels if norm(t) in known]
+    if (request.get('tags') and not translated['tags'] and not request.get('title')
+            or len(translated['excluded_tags']) < len(request.get('excluded_tags', []))):
+        return None
+    return translated
 
 
 def further_searches(searches, taxonomy):
@@ -34,12 +47,8 @@ def further_searches(searches, taxonomy):
                     vocab = taxonomy(source)
                 except (OSError, ValueError, RuntimeError):
                     continue
-                known = {norm(t): t for t in [*vocab.get('genres', []), *vocab['tags']]}
-                for field in ('tags', 'excluded_tags'):
-                    translated = [label if norm(t) in ('yuri', 'girlslove', 'shoujoai') else t for t in base[field]]
-                    request[field] = [known[norm(t)] for t in translated if norm(t) in known]
-                if (base['tags'] and not request['tags'] and not base['title']
-                        or len(request['excluded_tags']) < len(base['excluded_tags'])):
+                request = translate_tags(request, vocab, label)
+                if request is None:
                     continue
             yield request
     other = alternatives()
@@ -156,38 +165,59 @@ class Catalogues:
             return {'tags': {x['attributes']['name']['en']: x['id'] for x in data['data']}}
         return {'information': 'MangaUpdates : recherche par titre uniquement, puis genres et catégories des fiches.'}
 
-    def reader_reviews(self, candidate_id):
-        work = self.store.get(candidate_id)
-        sources = [s for s in work['sources'] if s['catalogue'] in ('anilist', 'myanimelist')] if work else []
-        if not sources:
-            return {'error': 'Une fiche AniList ou MyAnimeList identifiée est nécessaire.'}
-        errors = []
-        for source in sources:
-            try:
-                if source['catalogue'] == 'anilist':
-                    query = 'query($id:Int!){Media(id:$id,type:MANGA){id reviews(perPage:3,sort:RATING_DESC){nodes{id summary body(asHtml:false) siteUrl}}}}'
-                    payload = {'query': query, 'variables': {'id': int(source['catalogue_id'])}}
-                    media = self.fetch('anilist', 'https://graphql.anilist.co', payload)['data']['Media']
-                    if not media or str(media['id']) != source['catalogue_id']:
-                        continue
-                    entries = [(r['id'], r['siteUrl'], r['summary'] + '\n' + r['body']) for r in media['reviews']['nodes']
-                               if r and r.get('body') and '~!' not in r['body']]
-                else:
-                    data = self.fetch('myanimelist', 'https://api.jikan.moe/v4/manga/' + source['catalogue_id'] + '/reviews')
-                    entries = [(r['mal_id'], r['url'], r['review']) for r in data['data']
-                               if not r.get('is_spoiler') and r.get('review') and r.get('url')]
-            except (OSError, ValueError, KeyError) as error:
-                errors.append(str(error)[:200])
-                continue
-            reviews = {}
-            for review_id, url, excerpt in entries[:2]:
+    def reviews_for_comparison(self, candidate_ids):
+        """One AniList request for the shortlist. Fall back to an identified MAL record."""
+        reports, anilist, mal = {}, {}, {}
+        for wid in candidate_ids:
+            work = self.store.get(wid)
+            for source in work['sources'] if work else ():
+                if source['catalogue'] == 'anilist' and source['catalogue_id'].isdigit():
+                    anilist.setdefault(wid, source)
+                if source['catalogue'] == 'myanimelist':
+                    mal.setdefault(wid, source)
+            reports[wid] = {'fields': {}} if wid in anilist or wid in mal else {'error': 'Aucune fiche compatible pour les avis.'}
+
+        def attach(wid, source, entries):
+            fields = {}
+            for review_id, url, body in entries[:2]:
                 field = 'reader_review_' + str(review_id)
-                reviews[field] = excerpt.strip()[:700]
-                reviews[field + '_url'] = url
-            if reviews:
-                source['fields'].update(reviews)
-                return {'source_id': source['id'], 'fields': reviews}
-        return {'error': ' · '.join(errors)} if errors else {'fields': {}}
+                excerpt = body.strip()
+                fields[field] = excerpt if len(excerpt) <= 1400 else excerpt[:800] + '\n[…]\n' + excerpt[-580:]
+                fields[field + '_url'] = url
+            if fields:
+                source['fields'].update(fields)
+                reports[wid] = {'source_id': source['id'], 'fields': fields}
+
+        if anilist:
+            query = ('query($ids:[Int]){Page(perPage:5){media(id_in:$ids,type:MANGA){id '
+                     'reviews(perPage:3,sort:RATING_DESC){nodes{id summary body(asHtml:false) siteUrl}}}}}')
+            ids = sorted({int(s['catalogue_id']) for s in anilist.values()})
+            try:
+                payload = {'query': query, 'variables': {'ids': ids}}
+                rows = self.fetch('anilist', 'https://graphql.anilist.co', payload)['data']['Page']['media']
+                by_id = {str(r['id']): r for r in rows}
+                for wid, source in anilist.items():
+                    media = by_id.get(source['catalogue_id'])
+                    if media:
+                        attach(wid, source, [(r['id'], r['siteUrl'], (r.get('summary') or '') + '\n' + r['body'])
+                               for r in media['reviews']['nodes'] if r and r.get('siteUrl') and r.get('body')
+                               and '~!' not in r['body']])
+            except (OSError, ValueError, KeyError) as error:
+                for wid in anilist:
+                    reports[wid] = {'error': str(error)[:200]}
+        for wid, source in mal.items():
+            if reports[wid].get('fields'):
+                continue
+            try:
+                data = self.fetch('myanimelist', 'https://api.jikan.moe/v4/manga/' + source['catalogue_id'] + '/reviews')
+                attach(wid, source, [(r['mal_id'], r['url'], r['review']) for r in data['data']
+                       if not r.get('is_spoiler') and r.get('review') and r.get('url')])
+            except (OSError, ValueError, KeyError) as error:
+                reports[wid] = {'error': str(error)[:200]}
+        return reports
+
+    def reader_reviews(self, candidate_id):
+        return self.reviews_for_comparison([candidate_id])[candidate_id]
 
     def cover_url(self, source_id):
         """Retrouve la jaquette de l'identifiant exact, avec le cache des catalogues."""
@@ -222,7 +252,18 @@ class Catalogues:
                         return f'https://uploads.mangadex.org/covers/{key}/{name}.256.jpg'
         return None
 
-    def search(self, source, title, tags, excluded_tags, country, finished, limit=6, page=1):
+    def comparison_searches(self, request, include_backlist):
+        """Independent samples of well-rated works, including an older publication window."""
+        base = dict({'title': '', 'excluded_tags': [], 'country': '', 'finished': False}, **request)
+        base.update(source='anilist', page=1, limit=8)
+        query = translate_tags(base, self.taxonomy('anilist'), 'Yuri')
+        if query:
+            yield dict(query, by_score=True)
+            if include_backlist:
+                yield dict(query, by_score=True, before_year=date.today().year - 9)
+
+    def search(self, source, title, tags, excluded_tags, country, finished, limit=6, page=1,
+               by_score=False, before_year=None):
         limit = max(1, min(20, int(limit)))
         if type(page) is not int or page < 1 or page > 100:
             return {'error': 'Page de catalogue invalide.'}
@@ -239,8 +280,12 @@ class Catalogues:
             excluded_genres = [t for t in excluded_tags if t in genre_names]
             tags = [t for t in tags if t not in genre_names]
             excluded_tags = [t for t in excluded_tags if t not in genre_names]
-            args = ['type:MANGA', 'format_in:[MANGA,ONE_SHOT]', 'sort:[POPULARITY_DESC]']
+            args = ['type:MANGA', 'format_in:[MANGA,ONE_SHOT]', 'sort:[SCORE_DESC]' if by_score else 'sort:[POPULARITY_DESC]']
             variables, declarations = {}, []
+            if before_year is not None:
+                declarations.append('$before:FuzzyDateInt')
+                args.append('startDate_lesser:$before')
+                variables['before'] = before_year * 10000 + 101
             for name, value, kind, argument in [('q', title, 'String', 'search'), ('tags', tags, '[String]', 'tag_in'),
                 ('excluded', excluded_tags, '[String]', 'tag_not_in'), ('genres', genres, '[String]', 'genre_in'),
                 ('excluded_genres', excluded_genres, '[String]', 'genre_not_in'), ('country', country, 'CountryCode', 'countryOfOrigin')]:
@@ -316,6 +361,7 @@ class Catalogues:
     def myanimelist(row):
         score, votes = row.get('score'), row.get('scored_by')
         return {'id': row['mal_id'], 'title': row['title'], 'url': row['url'], 'format': row.get('type'),
+                'year': ((row.get('published') or {}).get('prop', {}).get('from') or {}).get('year'),
                 'aliases': [t['title'] for t in row.get('titles', [])],
                 'country': {'Manga': 'JP', 'Manhwa': 'KR', 'Manhua': 'CN'}.get(row.get('type')),
                 'status': {'Finished': 'FINISHED', 'Publishing': 'RELEASING',
@@ -328,7 +374,8 @@ class Catalogues:
     @staticmethod
     def anilist(row):
         votes = sum(x['amount'] for x in (row.get('stats') or {}).get('scoreDistribution') or [])
-        return {'id': row['id'], 'format': row.get('format'), 'chapters':row.get('chapters'), 'title': row['title'], 'aliases': list(row['title'].values()) + row.get('synonyms', []),
+        return {'id': row['id'], 'format': row.get('format'), 'year': (row.get('startDate') or {}).get('year'),
+                'chapters':row.get('chapters'), 'title': row['title'], 'aliases': list(row['title'].values()) + row.get('synonyms', []),
                 'rating': f"{row['averageScore']}/100 ({votes} votes)" if row.get('averageScore') and votes else '',
                 'url': row['siteUrl'], 'country': row.get('countryOfOrigin'), 'status': row.get('status'),
                 'tags': row.get('tags', []), 'genres': row.get('genres', []), 'synopsis': row.get('description'),
@@ -337,7 +384,7 @@ class Catalogues:
     @staticmethod
     def mangadex(row):
         a = row['attributes']
-        return {'id': row['id'], 'title': a['title'],
+        return {'id': row['id'], 'title': a['title'], 'year': a.get('year'),
                 'aliases': list(a['title'].values()) + [v for x in a.get('altTitles', []) for v in x.values()],
                 'url': 'https://mangadex.org/title/' + row['id'], 'language': a.get('originalLanguage'),
                 'status': a.get('status'), 'synopsis_en': a.get('description', {}).get('en'),
