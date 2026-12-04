@@ -6,7 +6,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from agent import Advisor
+from agent import Advisor, format_rank, merge_advice
+from catalogue_clients import Catalogues
 from mobile_engine import Engine
 from storage import Store, canonical
 
@@ -50,6 +51,7 @@ class DistributionEngineTests(unittest.TestCase):
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
         client = Mock()
         catalogues = Mock()
+        catalogues.taxonomy.return_value = {'tags': []}
         catalogues.search.return_value = works[:4]
         client.response.side_effect = [
             {'output': [tool('set_request', summary=prompt, constraints=constraints),
@@ -73,6 +75,72 @@ class DistributionEngineTests(unittest.TestCase):
         engine = Engine(self.runtime, self.seed)
         self.assertEqual(engine.request('history'), [])
         self.assertEqual(engine.request('mangatime/library'), [])
+
+    def test_two_choices_expand_across_catalogues_to_five_verified_series(self):
+        store = Store(self.runtime, data_root=self.seed)
+        works = [store.register(canonical('test', {
+            'id': n, 'title': f'Œuvre {n}', 'tags': [{'name': 'Yuri'}, {'name': 'Villainess'}],
+            'format': 'ONE_SHOT' if n == 5 else 'MANGA', 'chapters': 1 if n == 5 else 20,
+            'synopsis': 'A villainess falls in love with the heroine. ' * 5})) for n in range(6)]
+        prompt = 'GL villainess'
+        constraints = [{'id': 'relationship', 'kind': 'topic', 'value': 'Yuri', 'description': 'GL',
+                        'user_quote': 'GL', 'priority': 'strict'},
+                       {'id': 'lead', 'kind': 'topic', 'value': 'Villainess', 'description': 'villainess',
+                        'user_quote': 'villainess', 'priority': 'strict'}]
+        def call(name, **args):
+            return {'type': 'function_call', 'name': name, 'call_id': name, 'arguments': json.dumps(args)}
+        def answer(indices):
+            choices = [{'candidate_id': works[n]['id'], 'fit': 'strong', 'personal_basis': [], 'evidence': [],
+                        'checks': [{'constraint_id': c['id'], 'verdict': 'supported', 'evidence': [
+                            {'source_id': works[n]['id'], 'field': 'tags', 'quote': c['value']}]} for c in constraints]}
+                       for n in indices]
+            body = {'status': 'recommendation', 'recommendations': choices, 'message': 'Choix', 'reservations': ['Partiel']}
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(body)}]}]}
+        catalogues, client = Mock(), Mock()
+        catalogues.taxonomy.side_effect = lambda name: {'tags': ['Girls Love'] if name == 'myanimelist' else ["Girls' Love", 'Villainess']}
+        def search(**args):
+            if args['source'] == 'anilist' and len(args['tags']) == 2:
+                return [works[0], works[1], works[5]]
+            if args['source'] == 'myanimelist':
+                self.assertEqual(args['tags'], ['Girls Love'])
+                return [works[1], works[2]]
+            if args['source'] == 'mangadex':
+                return works[3:5]
+            return []
+        catalogues.search.side_effect = search
+        initial = {'output': [call('set_request', summary=prompt, constraints=constraints),
+                              call('local_candidates', query='aucune fiche en cache'),
+                              call('catalogue_search', source='anilist', title='', tags=['Yuri', 'Villainess']),
+                              *(call('inspect_work', candidate_id=w['id']) for w in works[:2])]}
+        def reply(items, context, final_only=False):
+            if client.response.call_count == 1:
+                return initial
+            if client.response.call_count == 2:
+                return answer([0, 1])
+            self.assertIn('needs_enrichment', items[-1]['content'])
+            return answer([2, 3, 4])
+        client.response.side_effect = reply
+        job = {'prompt': prompt, 'scope': 'discovery', 'count': 5, 'mode': 'absolute', 'cancel': threading.Event(),
+               'cost_usd': 0, 'input_tokens': 0, 'output_tokens': 0}
+        result = Advisor(store, catalogues, client).run(job, lambda _: None)
+        self.assertEqual([r['candidate_id'] for r in result['recommendations']], [w['id'] for w in works[:5]])
+        self.assertEqual(catalogues.search.call_args_list[0].kwargs['limit'], 15)
+        client.search_publications.assert_not_called()
+
+    def test_format_preference_changes_replacement_without_excluding_unknown_lengths(self):
+        store = Store(self.runtime, data_root=self.seed)
+        row = {'id': 42, 'title': {'romaji': 'Court'}, 'format': 'ONE_SHOT', 'siteUrl': '', 'description': 'Une histoire.'}
+        short = store.register(canonical('anilist', Catalogues.anilist(row)))
+        series = store.register(canonical('test', {'id': 2, 'title': 'Long', 'chapters': 20, 'synopsis': 'Une histoire.'}))
+        unknown = store.register(canonical('test', {'id': 3, 'title': 'Inconnu', 'chapters': 1, 'status': 'RELEASING'}))
+        def choice(work):
+            return {'status': 'recommendation', 'recommendations': [{'candidate_id': work['id'], 'fit': 'strong',
+                    'personal_basis': [], 'checks': [], 'evidence': [{'source_id': work['id'], 'field': 'synopsis', 'quote': 'histoire'}]}]}
+        for preference, expected in [('prefer_series', series), ('prefer_one_shots', short), ('any', short)]:
+            contract = {'constraints': [], 'format_preference': preference}
+            result = merge_advice(choice(short), choice(series), contract, store, 'discovery', {short['id'], series['id']}, set(), 1, 'guided')
+            self.assertEqual(result['recommendations'][0]['candidate_id'], expected['id'])
+            self.assertEqual(format_rank(unknown, preference), 1)
 
     def test_discovery_checks_catalogue_alias_against_latest_import_and_cache(self):
         title = "Attacking the Girls’ Dormitory of the Demon King"

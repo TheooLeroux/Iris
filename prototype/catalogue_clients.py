@@ -9,41 +9,55 @@ import urllib.parse
 import urllib.request
 from storage import RUNTIME, canonical, norm, narrative_quality
 
-FIELDS = '''id title{romaji english native} synonyms countryOfOrigin status chapters genres
+FIELDS = '''id format title{romaji english native} synonyms countryOfOrigin status chapters genres
 averageScore stats{scoreDistribution{amount}}
 tags{name rank isMediaSpoiler isGeneralSpoiler} description(asHtml:false) siteUrl
 staff(perPage:8){edges{node{name{full}}}}'''
 
 
-def further_searches(searches):
-    """Try another catalogue, then another page or a broader thematic query."""
+def further_searches(searches, taxonomy):
+    """Translate a thematic search to each index, paginate, then relax retrieval tags."""
     if not searches:
         return
     # Prefer the original theme over follow-up lookups for individual titles.
     base = next((args for args, _ in searches if not args.get('title')), searches[0][0])
     base = dict({'title': '', 'tags': [], 'excluded_tags': [], 'country': '',
                  'finished': False, 'limit': 8, 'page': 1}, **base)
-    used = {args['source'] for args, _ in searches}
-    alternatives = []
     gl_tag = {'myanimelist': 'Girls Love', 'anilist': 'Yuri', 'mangadex': "Girls' Love"}
-    for source, label in gl_tag.items():
-        if source not in used:
+    def alternatives():
+        for source, label in gl_tag.items():
+            if source == base['source']:
+                continue
             request = dict(base, source=source, page=1)
-            for field in ('tags', 'excluded_tags'):
-                request[field] = [label if norm(tag) in ('yuri', 'girlslove', 'shoujoai') else tag for tag in base[field]]
-            alternatives.append(request)
-    if alternatives:
-        yield alternatives[0]
+            if base['tags'] or base['excluded_tags']:
+                try:
+                    vocab = taxonomy(source)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                known = {norm(t): t for t in [*vocab.get('genres', []), *vocab['tags']]}
+                for field in ('tags', 'excluded_tags'):
+                    translated = [label if norm(t) in ('yuri', 'girlslove', 'shoujoai') else t for t in base[field]]
+                    request[field] = [known[norm(t)] for t in translated if norm(t) in known]
+                if (base['tags'] and not request['tags'] and not base['title']
+                        or len(request['excluded_tags']) < len(base['excluded_tags'])):
+                    continue
+            yield request
+    other = alternatives()
+    first = next(other, None)
+    if first:
+        yield first
     for args, n in reversed(searches):
         if n >= args.get('limit', 6) and args.get('page', 1) < 100:
             following = dict(args, page=args.get('page', 1) + 1)
             if not any(previous == following for previous, _ in searches):
                 yield following
-                return
+    yield from other
     if len(base['tags']) > 1:
-        yield dict(base, tags=base['tags'][:1], page=1)
-    elif len(alternatives) > 1:
-        yield alternatives[1]
+        for i in reversed(range(len(base['tags']))):
+            yield dict(base, tags=base['tags'][:i] + base['tags'][i+1:], page=1)
+        if len(base['tags']) > 2:
+            for tag in base['tags']:
+                yield dict(base, tags=[tag], page=1)
 
 
 class Catalogues:
@@ -301,7 +315,7 @@ class Catalogues:
     @staticmethod
     def myanimelist(row):
         score, votes = row.get('score'), row.get('scored_by')
-        return {'id': row['mal_id'], 'title': row['title'], 'url': row['url'],
+        return {'id': row['mal_id'], 'title': row['title'], 'url': row['url'], 'format': row.get('type'),
                 'aliases': [t['title'] for t in row.get('titles', [])],
                 'country': {'Manga': 'JP', 'Manhwa': 'KR', 'Manhua': 'CN'}.get(row.get('type')),
                 'status': {'Finished': 'FINISHED', 'Publishing': 'RELEASING',
@@ -314,7 +328,7 @@ class Catalogues:
     @staticmethod
     def anilist(row):
         votes = sum(x['amount'] for x in (row.get('stats') or {}).get('scoreDistribution') or [])
-        return {'id': row['id'], 'chapters':row.get('chapters'), 'title': row['title'], 'aliases': list(row['title'].values()) + row.get('synonyms', []),
+        return {'id': row['id'], 'format': row.get('format'), 'chapters':row.get('chapters'), 'title': row['title'], 'aliases': list(row['title'].values()) + row.get('synonyms', []),
                 'rating': f"{row['averageScore']}/100 ({votes} votes)" if row.get('averageScore') and votes else '',
                 'url': row['siteUrl'], 'country': row.get('countryOfOrigin'), 'status': row.get('status'),
                 'tags': row.get('tags', []), 'genres': row.get('genres', []), 'synopsis': row.get('description'),

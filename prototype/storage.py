@@ -85,13 +85,18 @@ def canonical(source, row):
         'creators': ' | '.join(x for x in row.get('creators', []) if x),
         'publication_details': clean(row.get('status')),
         'chapters': str(row.get('chapters') or ''),
+        'format': row.get('format') or '',
     }
     if row.get('rating'):
         fields['community_rating'] = row['rating']
+    ranks = {t['name']: t['rank'] for t in row.get('tags', []) if t.get('name') and type(t.get('rank')) is int
+             and 0 <= t['rank'] <= 100}
+    if ranks:
+        fields['tag_relevance'] = ' | '.join(f'{name} ({rank}%)' for name, rank in ranks.items())
     return {'id': sid, 'catalogue': source, 'catalogue_id': str(row['id']), 'title': title,
             'url': row.get('url', ''), 'fields': fields, 'aliases': aliases,
             'creators': [x for x in row.get('creators', []) if x], 'tags': [x for x in tags if x],
-            'genres': genres, 'country': country, 'status': status}
+            'genres': genres, 'country': country, 'status': status, 'tag_ranks': ranks}
 
 
 class Store:
@@ -180,6 +185,8 @@ class Store:
                         previous[key] = source[key]
                 for key in ('aliases', 'creators', 'tags', 'genres'):
                     previous[key] = list(dict.fromkeys(previous.get(key, []) + source.get(key, [])))
+                if source.get('tag_ranks'):
+                    previous.setdefault('tag_ranks', {}).update(source['tag_ranks'])
                 self._index(work)
                 self.persist_work(work)
                 return work

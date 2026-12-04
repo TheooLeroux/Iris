@@ -1,2 +1,3 @@
-Iris tient compte des variantes d’articles dans les titres anglais pour repérer les lectures déjà présentes dans MangaTime, y compris sous un titre romanisé.
-La vérification utilise le dernier export importé et prend en compte les nouveaux alias des fiches déjà en cache.
+Pour une demande de plusieurs lectures, Iris compare davantage de fiches et adapte les thèmes de recherche au vocabulaire de chaque catalogue.
+À pertinence comparable, Iris privilégie les séries à plusieurs chapitres. Une demande de one-shots inverse cette préférence.
+Si la sélection reste incomplète, le conseil indique les sources interrogées et le nombre de fiches examinées.

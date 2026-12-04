@@ -467,7 +467,14 @@ class AdvisorTests(unittest.TestCase):
                                  'evidence': [{'source_id': source['id'], 'field': 'synopsis', 'quote': quote}]}
                                 for key, quote in [('gl', 'Two women fall in love'), ('magic', 'witches teaching magic')]]
         catalogues = unittest.mock.Mock()
-        catalogues.search.side_effect = [[first], TimeoutError('indisponible'), [second]]
+        catalogues.taxonomy.return_value = {'tags': ['Girls Love', 'Fantasy']}
+        def find(**args):
+            if args['source'] == 'myanimelist':
+                raise TimeoutError('indisponible')
+            if args['source'] != 'anilist':
+                return []
+            return [first] * args['limit'] if args.get('page', 1) == 1 else [second]
+        catalogues.search.side_effect = find
         def call(name, **args):
             return {'type': 'function_call', 'name': name, 'call_id': name, 'arguments': json.dumps(args)}
         def final(n):
@@ -475,7 +482,7 @@ class AdvisorTests(unittest.TestCase):
             return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(result)}]}]}
         client = unittest.mock.Mock()
         client.response.side_effect = [
-            {'output': [call('set_request', summary=prompt, constraints=constraints), call('local_candidates', query='witch'),
+            {'output': [call('set_request', summary=prompt, constraints=constraints), call('local_candidates', query='sorcellerie'),
                         call('catalogue_search', source='anilist', title='', tags=['Yuri', 'Fantasy'], excluded_tags=[],
                              country='', finished=True, page=1, limit=1), call('inspect_work', candidate_id=first['id'])]},
             final(1), {'output': [call('inspect_work', candidate_id=second['id'])]}, final(2)]
