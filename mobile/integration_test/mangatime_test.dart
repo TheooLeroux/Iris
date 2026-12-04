@@ -2,6 +2,7 @@ import 'package:entre_les_lignes/engine.dart';
 import 'package:flutter/material.dart';
 import 'package:entre_les_lignes/main.dart';
 import 'package:entre_les_lignes/mangatime.dart';
+import 'package:entre_les_lignes/settings.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -62,7 +63,16 @@ void main() {
           ? 'Remplacer la session MangaTime'
           : 'Importer la session MangaTime',
     );
-    await tester.ensureVisible(sessionButton);
+    await tester.scrollUntilVisible(
+      sessionButton,
+      160,
+      scrollable: find
+          .descendant(
+            of: find.byType(SettingsPage),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
     await tester.pumpAndSettle();
     expect(sessionButton, findsOneWidget);
     expect(tester.takeException(), isNull);
