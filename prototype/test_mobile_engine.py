@@ -46,6 +46,24 @@ class MobileEngineTests(unittest.TestCase):
         self.assertEqual(restarted.request('history')[0]['status'], 'error')
         self.assertIn('fermeture', restarted.request('history')[0]['error'])
 
+    def test_background_result_imports_then_uses_cached_export(self):
+        body = json.dumps({'prompt': 'Fantasy'})
+        export = {'data': '[]', 'file': 'mangatime-20261204-090000-test.json'}
+        with patch('mobile_engine.Advisor.run', side_effect=lambda *args: {'message': 'Terminé'}):
+            self.assertEqual(self.engine.background_result('one', body, 'test', json.dumps(export)), '')
+            self.assertEqual(self.engine.background_result('two', body, 'test', '{"error":true}'), '')
+        restored = Engine(self.temp.name, PROJECT)
+        self.assertEqual(restored.request('mangatime/snapshot')['rows'], [])
+        self.assertEqual(restored.request('history/one')['result']['message'], 'Terminé')
+        self.assertIn('04/12/2026', restored.request('history/two')['result']['reservations'][0])
+
+    def test_background_result_rejects_unavailable_folder_without_snapshot(self):
+        with tempfile.TemporaryDirectory() as empty:
+            engine = Engine(empty, PROJECT / 'mobile' / 'seed')
+            error = engine.background_result('one', '{"prompt":"Fantasy"}', 'test', '{"error":true}')
+            self.assertIn('Dossier MangaTime indisponible', error)
+            self.assertEqual(engine.request('history'), [])
+
     def test_mobile_calls_catalogues_directly(self):
         with patch('mobile_engine.reading_links.search', return_value={'works': []}) as search:
             result = self.engine.request('reading/search?title=Une+%C5%93uvre')

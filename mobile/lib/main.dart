@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'advice.dart';
 import 'library.dart';
 import 'history.dart';
@@ -48,7 +49,7 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
     sync.start();
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) IrisUpdates.check(context, automatic: true);
+      if (mounted) restoreAdvice();
     });
   }
 
@@ -71,33 +72,42 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> preview(Map<String, dynamic> request) async {
-    FocusManager.instance.primaryFocus?.unfocus();
-    if (loading) return;
-    setState(() => loading = true);
+  Future<void> restoreAdvice() async {
+    Map? job;
     try {
-      if (!await server.configured()) {
-        if (!mounted) return;
-        await settings();
-        if (!await server.configured()) return;
-      }
-      await sync.refresh();
-      if (sync.error != null) {
-        if (!sync.hasImport) throw FormatException(sync.error!);
-        if (!mounted) return;
-        final date = sync.exportDate;
-        final label = date == null
-            ? 'ton dernier export enregistré'
-            : 'ton export du ${MaterialLocalizations.of(context).formatCompactDate(date)}';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Dossier indisponible. Recherche avec $label.'),
-          ),
-        );
-      }
-      final result = await server.advise(request);
-      if (!mounted) return;
-      await showAdvice(result);
+      job = await server.pendingAdvice();
+    } on MissingPluginException {
+      // Les autres cibles Flutter ne disposent pas du service Android.
+    }
+    if (!mounted || loading) return;
+    if (job == null) {
+      IrisUpdates.check(context, automatic: true);
+      return;
+    }
+    await trackAdvice(() async => job);
+  }
+
+  Future<void> preview(Map<String, dynamic> request) => trackAdvice(() async {
+    var job = await server.startAdvice(request);
+    if (job['status'] == 'needs_key' && mounted) {
+      await settings();
+      if (!mounted || !await server.configured()) return null;
+      job = await server.startAdvice(request);
+    }
+    return job;
+  });
+
+  Future<void> trackAdvice(Future<Map?> Function() getJob) async {
+    if (loading) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => loading = true);
+    String? id;
+    try {
+      final job = await getJob();
+      if (!mounted || job == null) return;
+      id = job['id'] as String?;
+      final result = await server.waitForAdvice(job);
+      if (mounted) await showAdvice(result);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -105,12 +115,13 @@ class _NotebookState extends State<Notebook> with WidgetsBindingObserver {
             content: Text(
               e is FormatException
                   ? e.message
-                  : 'Recherche indisponible. Vérifie ta connexion Internet et réessaie.',
+                  : 'Recherche indisponible. Réessaie depuis Iris.',
             ),
           ),
         );
       }
     } finally {
+      if (mounted && id != null) await server.ackAdvice(id);
       if (mounted) {
         setState(() {
           loading = false;

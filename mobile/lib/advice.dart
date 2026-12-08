@@ -369,7 +369,7 @@ class _AdvicePageState extends State<AdvicePage> {
                       child: Semantics(
                         liveRegion: true,
                         child: const Text(
-                          'Iris compare les titres à tes envies. Cela peut prendre un moment.',
+                          'Tu peux utiliser une autre appli. Tu retrouveras le conseil dans ton historique.',
                           textAlign: TextAlign.center,
                           style: TextStyle(
                             fontSize: 12,

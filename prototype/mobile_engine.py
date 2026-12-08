@@ -5,6 +5,7 @@ import secrets
 import shutil
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
@@ -79,7 +80,35 @@ class Engine:
     def client(self, key):
         return NativeOpenAI(key, self.transport) if self.transport else OpenAI(key)
 
-    def start(self, body, key):
+    def background_result(self, run_id, raw_body, key, raw_export):
+        try:
+            self.run_background_advice(run_id, raw_body, key, raw_export)
+            return ''
+        except ValueError as error:
+            return str(error)[:500]
+
+    def run_background_advice(self, run_id, raw_body, key, raw_export):
+        body = json.loads(raw_body)
+        export = json.loads(raw_export)
+        warning = None
+        try:
+            if export.get('data') is not None:
+                date = re.match(r'^mangatime-(\d{8}-\d{6})', export.get('file') or '', re.I)
+                stamp = datetime.strptime(date[1], '%Y%m%d-%H%M%S').timestamp() if date else None
+                self.request('mangatime/library', {'library': json.loads(export['data']), 'exported_at': stamp})
+            if export.get('error'):
+                raise OSError(export['error'])
+        except (ValueError, OSError):
+            cached = self.request('mangatime/snapshot')
+            if not cached['has_import']:
+                raise ValueError('Dossier MangaTime indisponible. Vérifie le dossier des exports.')
+            stamp = cached['exported_at']
+            label = datetime.fromtimestamp(stamp).strftime('%d/%m/%Y') if stamp else None
+            warning = ('Dossier MangaTime indisponible. Recherche avec ton export du ' + label + '.'
+                       if label else 'Dossier MangaTime indisponible. Recherche avec ton dernier export enregistré.')
+        self.start(body, key, run_id=run_id, warning=warning)
+
+    def start(self, body, key, *, run_id=None, warning=None):
         if not key:
             raise ValueError('Ajoute ta clé API dans les réglages pour lancer les conseils.')
         prompt = str(body.get('prompt', '')).strip()
@@ -103,7 +132,7 @@ class Engine:
             self.store = store
             self.catalogues.store = store
             advisor = Advisor(store, self.catalogues, self.client(key))
-            job = {'id': secrets.token_hex(8), 'prompt': prompt, 'scope': 'discovery', 'count': count,
+            job = {'id': run_id or secrets.token_hex(8), 'prompt': prompt, 'scope': 'discovery', 'count': count,
                    'mode': mode, 'filters': filters, 'status': 'running', 'step': 'Démarrage',
                    'created': time.time(), 'input_tokens': 0, 'output_tokens': 0, 'cost_usd': 0.0,
                    'cancel': threading.Event(), 'trace': []}
@@ -113,6 +142,8 @@ class Engine:
         def work():
             try:
                 result = advisor.run(job, lambda message: job.update(step=message))
+                if warning:
+                    result.setdefault('reservations', []).append(warning)
                 if job['cancel'].is_set():
                     raise Cancelled()
                 job.update(result=result, status='done', step='Recherche terminée')
@@ -126,7 +157,10 @@ class Engine:
                     store.save_run(self.public(job))
                 finally:
                     job['saved'] = True
-        threading.Thread(target=work, daemon=True).start()
+        if run_id is None:
+            threading.Thread(target=work, daemon=True).start()
+        else:
+            work()  # Le service Android possède déjà un thread jusqu'à l'écriture en base.
         return self.public(job)
 
     def request(self, path, body=None, key=''):

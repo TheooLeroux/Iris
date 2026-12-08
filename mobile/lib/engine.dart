@@ -41,16 +41,43 @@ class IrisEngine {
     }
   }
 
-  Future<Map> advise(Map body) async {
-    var job = await request('advise', body: body);
+  Future<Map?> pendingAdvice() =>
+      channel.invokeMapMethod<String, dynamic>('pendingAdvice');
+
+  Future<Map> startAdvice(Map body) async {
+    try {
+      return (await channel.invokeMapMethod<String, dynamic>(
+        'startAdvice',
+        jsonEncode(body),
+      ))!;
+    } on PlatformException catch (error) {
+      throw FormatException(error.message ?? 'Recherche indisponible.');
+    }
+  }
+
+  Future<void> ackAdvice(String id) => channel.invokeMethod('ackAdvice', id);
+
+  Future<Map> waitForAdvice(Map job) async {
+    final id = job['id'] as String;
     while (job['status'] == 'running' && !closed) {
       await Future<void>.delayed(const Duration(seconds: 2));
-      job = await request('jobs/${job['id']}');
+      if (closed) break;
+      final current = await pendingAdvice();
+      if (current == null || current['id'] != id) break;
+      job = current;
     }
-    if (job['status'] != 'done') {
+    if (job['status'] != 'finished') {
       throw FormatException(job['error'] ?? 'Recherche interrompue.');
     }
-    return job['result'] as Map;
+    final run = await request('history/${Uri.encodeComponent(id)}');
+    if (run is! Map || run['status'] != 'done') {
+      throw FormatException(
+        run is Map && run['error'] is String
+            ? run['error']
+            : 'Recherche interrompue. Tu peux la relancer.',
+      );
+    }
+    return run['result'] as Map;
   }
 
   Future<String?> cover(List sources) async {

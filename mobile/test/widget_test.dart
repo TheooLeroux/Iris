@@ -27,6 +27,7 @@ void main() {
     messenger.setMockMethodCallHandler(const MethodChannel('iris/engine'), (
       call,
     ) async {
+      if (call.method == 'pendingAdvice') return null;
       if (call.method == 'request') {
         final path = (call.arguments as Map)['path'];
         return jsonEncode({'data': path == 'history/index' ? [] : library});
@@ -46,50 +47,77 @@ void main() {
       null,
     );
   });
-  testWidgets(
-    'Un dossier indisponible permet un conseil avec le dernier export valide',
-    (tester) async {
-      final messenger =
-          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(
-        const MethodChannel('iris/library'),
-        (_) async => {
-          'data': '[]',
-          'checked': 1,
-          'file': 'mangatime-20261204-090000-test.json',
-          'error': 'Dossier indisponible.',
-        },
-      );
-      bool advised = false;
-      messenger.setMockMethodCallHandler(const MethodChannel('iris/engine'), (
-        call,
-      ) async {
-        if (call.method == 'settings') return {'configured': true};
-        final path = (call.arguments as Map)['path'];
-        if (path == 'advise') {
-          advised = true;
-          return jsonEncode({
-            'data': {
-              'status': 'done',
-              'result': {'message': 'Test terminé', 'recommendations': []},
-            },
-          });
+  for (final restore in [false, true]) {
+    testWidgets(
+      restore
+          ? 'Rouvre le conseil en cours après recréation de l’écran'
+          : 'Retrouve le conseil après un passage en arrière-plan',
+      (tester) async {
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        var started = restore;
+        var finished = false;
+        var launches = 0;
+        var acknowledgements = 0;
+        messenger.setMockMethodCallHandler(const MethodChannel('iris/engine'), (
+          call,
+        ) async {
+          final job = {
+            'id': 'conseil',
+            'status': finished ? 'finished' : 'running',
+          };
+          switch (call.method) {
+            case 'pendingAdvice':
+              return started ? job : null;
+            case 'startAdvice':
+              started = true;
+              launches++;
+              return job;
+            case 'ackAdvice':
+              acknowledgements++;
+              return null;
+            case 'request':
+              return jsonEncode({
+                'data': call.arguments['path'] == 'history/conseil'
+                    ? {
+                        'status': 'done',
+                        'result': {
+                          'message': 'Test terminé',
+                          'recommendations': [],
+                        },
+                      }
+                    : [],
+              });
+          }
+          return null;
+        });
+        await tester.pumpWidget(const ReadingApp());
+        await tester.pump();
+        if (!restore) {
+          final button = find.text('Trouver ma lecture');
+          await tester.ensureVisible(button);
+          await tester.tap(button);
+          await tester.pump();
         }
-        return jsonEncode({'data': []});
-      });
-      await tester.pumpWidget(const ReadingApp());
-      await tester.pumpAndSettle();
-      final button = find.text('Trouver ma lecture');
-      await tester.ensureVisible(button);
-      await tester.tap(button);
-      await tester.pump();
-      await tester.pump(const Duration(milliseconds: 400));
-      expect(advised, isTrue);
-      expect(find.text('Test terminé'), findsOneWidget);
-      Navigator.of(tester.element(find.text('Test terminé'))).pop();
-      await tester.pumpAndSettle();
-    },
-  );
+        expect(find.text('Recherche en cours…'), findsOneWidget);
+        final lifecycle = tester.binding.handleAppLifecycleStateChanged;
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.paused);
+        finished = true;
+        lifecycle(AppLifecycleState.hidden);
+        lifecycle(AppLifecycleState.inactive);
+        lifecycle(AppLifecycleState.resumed);
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('Test terminé'), findsOneWidget);
+        expect(launches, restore ? 0 : 1);
+        Navigator.of(tester.element(find.text('Test terminé'))).pop();
+        await tester.pumpAndSettle();
+        expect(acknowledgements, 1);
+      },
+    );
+  }
   testWidgets('Conseil compact, historique et bibliothèque MangaTime', (
     tester,
   ) async {
