@@ -21,6 +21,20 @@ def norm(value):
     return ''.join(c for c in value if c.isalnum())
 
 
+# Exact equivalents only. These names are shared by catalogue retrieval,
+# the local cache, ranking and evidence checks.
+THEME_KEYS = {norm(alias): norm(group[0]) for group in (
+    *GENRES.values(), ('Girls Love', 'Yuri', 'GL', 'Shoujo Ai'),
+    ('Vampire', 'Vampires'), ('Ghost', 'Ghosts'), ('Zombie', 'Zombies'),
+    ('Monster Girl', 'Monster Girls'), ('Magic', 'Magie'), ('Villainess', 'Vilainess', 'Méchante'),
+) for alias in group}
+
+
+def theme_key(label):
+    key = norm(label)
+    return THEME_KEYS.get(key, key)
+
+
 @lru_cache(maxsize=8192)
 def library_title_keys(title):
     exact = norm(title)
@@ -233,10 +247,14 @@ class Store:
     def candidates(self, query, scope, limit=12, *, allow_missing=False):
         """Rechercher aussi les œuvres publiques déjà découvertes, pas seulement la pile."""
         q = norm(query)
+        theme = theme_key(query)
+        def exact_theme(work):
+            return bool(theme) and any(theme_key(t) == theme for s in work['sources'] for t in s['tags'] + s['genres'])
         read_feedback = self.feedback(already_read=True)
         works = [w for w in list(self.works.values()) if self.eligibility(w, scope, allow_missing=allow_missing, read_feedback=read_feedback)[0]
-                 and (not q or q in norm(json.dumps(self.card(w, full=True), ensure_ascii=False)))]
-        works.sort(key=lambda w: (bool(q and q in norm(w['title'])), narrative_quality(w)['has_synopsis']), reverse=True)
+                 and (not q or exact_theme(w) or q in norm(json.dumps(self.card(w, full=True), ensure_ascii=False)))]
+        works.sort(key=lambda w: (bool(q and q == norm(w['title'])), exact_theme(w), bool(q and q in norm(w['title'])),
+                                  narrative_quality(w)['has_synopsis']), reverse=True)
         seen, result = set(), []
         for work in works:
             sources = {s['id'] for s in work['sources']}

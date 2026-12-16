@@ -8,7 +8,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date
-from storage import RUNTIME, canonical, norm, narrative_quality
+from storage import RUNTIME, canonical, norm, narrative_quality, theme_key
 
 CATALOGUES = ('anilist', 'mangadex', 'myanimelist', 'mangaupdates')
 
@@ -18,14 +18,25 @@ tags{name rank isMediaSpoiler isGeneralSpoiler} description(asHtml:false) siteUr
 staff(perPage:8){edges{node{name{full}}}}'''
 
 
+GL_LABELS = {'myanimelist': 'Girls Love', 'anilist': 'Yuri', 'mangadex': "Girls' Love"}
+
+
 def translate_tags(request, vocab, gl_label):
     known = {norm(t): t for t in [*vocab.get('genres', []), *vocab['tags']]}
+    equivalents = {theme_key(t): t for t in known.values()}
     translated = dict(request)
     for field in ('tags', 'excluded_tags'):
-        labels = [gl_label if norm(t) in ('yuri', 'girlslove', 'shoujoai') else t for t in request.get(field, [])]
-        translated[field] = [known[norm(t)] for t in labels if norm(t) in known]
-    if (request.get('tags') and not translated['tags'] and not request.get('title')
-            or len(translated['excluded_tags']) < len(request.get('excluded_tags', []))):
+        labels = []
+        for tag in request.get(field, []):
+            key = theme_key(tag)
+            preferred = gl_label if key == 'girlslove' else tag
+            match = known.get(norm(preferred)) or equivalents.get(key)
+            if match and match not in labels:
+                labels.append(match)
+            if not match and field == 'excluded_tags':
+                return None
+        translated[field] = labels
+    if request.get('tags') and not translated['tags'] and not request.get('title'):
         return None
     return translated
 
@@ -38,9 +49,8 @@ def further_searches(searches, taxonomy):
     base = next((args for args, _ in searches if not args.get('title')), searches[0][0])
     base = dict({'title': '', 'tags': [], 'excluded_tags': [], 'country': '',
                  'finished': False, 'limit': 8, 'page': 1}, **base)
-    gl_tag = {'myanimelist': 'Girls Love', 'anilist': 'Yuri', 'mangadex': "Girls' Love"}
     def alternatives():
-        for source, label in gl_tag.items():
+        for source, label in GL_LABELS.items():
             if source == base['source']:
                 continue
             request = dict(base, source=source, page=1)
@@ -58,7 +68,10 @@ def further_searches(searches, taxonomy):
     if first:
         yield first
     for args, n in reversed(searches):
-        if n >= args.get('limit', 6) and args.get('page', 1) < 100:
+        page_size = args.get('limit', 6)
+        if args['source'] == 'mangaupdates':
+            page_size = min(3, page_size)
+        if n >= page_size and args.get('page', 1) < 100:
             following = dict(args, page=args.get('page', 1) + 1)
             if not any(previous == following for previous, _ in searches):
                 yield following
@@ -264,14 +277,19 @@ class Catalogues:
         """Independent samples of well-rated works, including an older publication window."""
         base = dict({'title': '', 'excluded_tags': [], 'country': '', 'finished': False}, **request)
         base.update(source='anilist', page=1, limit=8)
-        query = translate_tags(base, self.taxonomy('anilist'), 'Yuri')
+        vocab = self.taxonomy('anilist')
+        query = translate_tags(base, vocab, 'Yuri')
         if query:
+            # Keep the main popularity search broad. This independent sample
+            # surfaces highly rated stories where the themes are prominent.
+            if any(t in vocab['tags'] for t in query['tags']):
+                query.update(minimum_tag_rank=55, limit=20)
             yield dict(query, by_score=True)
             if include_backlist:
-                yield dict(query, by_score=True, before_year=date.today().year - 9)
+                yield dict(query, by_score=True, limit=8, before_year=date.today().year - 9)
 
     def search(self, source, title, tags, excluded_tags, country, finished, limit=6, page=1,
-               by_score=False, before_year=None):
+               by_score=False, before_year=None, minimum_tag_rank=None):
         limit = max(1, min(20, int(limit)))
         if type(page) is not int or page < 1 or page > 100:
             return {'error': 'Page de catalogue invalide.'}
@@ -290,6 +308,8 @@ class Catalogues:
             excluded_tags = [t for t in excluded_tags if t not in genre_names]
             args = ['type:MANGA', 'format_in:[MANGA,ONE_SHOT]', 'sort:[SCORE_DESC]' if by_score else 'sort:[POPULARITY_DESC]']
             variables, declarations = {}, []
+            if minimum_tag_rank is not None and tags:
+                args.append(f'minimumTagRank:{int(minimum_tag_rank)}')
             if before_year is not None:
                 declarations.append('$before:FuzzyDateInt')
                 args.append('startDate_lesser:$before')
@@ -360,7 +380,7 @@ class Catalogues:
             if tags or excluded_tags:
                 genres = {norm(t): t for t in self.taxonomy(source)['genres']}
                 def label(tag):
-                    return 'Yuri' if norm(tag) in ('girlslove', 'yuri') else tag
+                    return 'Yuri' if theme_key(tag) == 'girlslove' else tag
                 for tag in tags:
                     name = label(tag)
                     genre = genres.get(norm(name))

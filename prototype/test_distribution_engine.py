@@ -6,8 +6,8 @@ import threading
 import unittest
 from unittest.mock import Mock, patch
 
-from agent import Advisor, format_rank, merge_advice, validate_result
-from catalogue_clients import Catalogues
+from agent import Advisor, OpenAI, format_rank, merge_advice, validate_result
+from catalogue_clients import Catalogues, further_searches, translate_tags
 from mobile_engine import Engine
 from storage import Store, canonical
 
@@ -26,6 +26,116 @@ class DistributionEngineTests(unittest.TestCase):
         self.library = self.seed / 'mangatime-20261119-134639-04c64935.json'
         self.library.write_text('[]', encoding='utf-8')
         self.runtime = self.root / 'runtime'
+
+    def test_request_locks_and_schema_respects_the_selected_count(self):
+        client = OpenAI('test')
+        with patch.object(client, 'send') as send:
+            for count, ids in [(3, ['sport', 'rivalry']), (1, []), (5, None)]:
+                context = {'maximum_recommendations': count}
+                if ids is not None:
+                    context.update(request_locked=True, check_ids=ids)
+                client.response([], context)
+                payload = send.call_args.args[0]
+                self.assertEqual('set_request' in [tool['name'] for tool in payload['tools']], ids is None)
+                schema = payload['text']['format']['schema']
+                recommendations = schema['properties']['recommendations']
+                self.assertEqual(recommendations['maxItems'], count)
+                checks = recommendations['items']['properties']['checks']
+                self.assertEqual(checks.get('maxItems'), len(ids) if ids is not None else None)
+                self.assertEqual(checks['items']['properties']['constraint_id'].get('enum'), ids or None)
+
+    def test_local_search_uses_catalogue_equivalents_and_excludes_library(self):
+        store = Store(self.runtime, data_root=self.seed)
+        store.register(canonical('test', {'id': 0, 'title': 'A vampire story'}))
+        work = store.register(canonical('test', {'id': 1, 'title': 'Le bal', 'tags': [
+            {'name': 'Yuri'}, {'name': 'Vampire'}]}))
+        for query in ('GL', "Girls' Love", 'Vampires'):
+            self.assertEqual(store.candidates(query, 'discovery', limit=1)[0]['id'], work['id'])
+        store.library_source_ids.add(work['id'])
+        self.assertEqual(store.candidates('GL', 'discovery'), [])
+
+    def test_translation_keeps_rare_tag_and_never_drops_an_exclusion(self):
+        request = dict(tags=['GL', 'Vampire', 'Yuri'], excluded_tags=['Ghost'])
+        vocab = {'tags': ["Girls' Love", 'Vampires', 'Ghosts']}
+        translated = translate_tags(request, vocab, "Girls' Love")
+        self.assertEqual(translated, dict(tags=["Girls' Love", 'Vampires'], excluded_tags=['Ghosts']))
+        self.assertIsNone(translate_tags(request, {'tags': ['Yuri', 'Vampire']}, 'Yuri'))
+        self.assertEqual(request['tags'], ['GL', 'Vampire', 'Yuri'])
+
+    def test_unindexed_themes_try_broader_genres_while_retaining_filters(self):
+        catalogues = Mock()
+        catalogues.taxonomy.return_value = {'tags': [], 'genres': ['Action', 'Fantasy', 'Horror']}
+        catalogues.search.return_value = []
+        advisor = Advisor(None, catalogues, None)
+        args = dict(source='anilist', title='', tags=['Clever Protagonist'], excluded_tags=['Horror'],
+                    country='KR', finished=True, limit=15, page=1)
+        job = {'cancel': threading.Event()}
+        advisor.lookup_discovery_source('anilist', args, '', '', job, ['Action', 'Fantasy'])
+        catalogues.search.assert_called_once_with(**dict(args, tags=['Action', 'Fantasy']))
+        blocked = advisor.lookup_discovery_source('anilist', dict(args, excluded_tags=['Unknown']),
+                                                   '', '', job, ['Action'])
+        self.assertTrue(blocked['incompatible'])
+        self.assertEqual(catalogues.search.call_count, 1)
+
+    def test_mangaupdates_full_page_of_three_can_continue(self):
+        args = dict(source='mangaupdates', tags=['Vampire'], limit=15, page=1)
+        routes = list(further_searches([(args, 3)], lambda _: {'tags': ['Vampire']}))
+        self.assertIn(dict(args, page=2), routes)
+
+    def test_ranked_sample_retrieves_prominent_themes_without_filtering_main_search(self):
+        store = Store(self.runtime, data_root=self.seed)
+        catalogues = Catalogues(store, self.runtime)
+        request = dict(source='anilist', title='', tags=['Yuri', 'Vampire'], excluded_tags=[],
+                       country='', finished=False)
+        with patch.object(catalogues, 'taxonomy', return_value={'genres': [], 'tags': request['tags']}), \
+                patch.object(catalogues, 'fetch', return_value={'data': {'Page': {'media': []}}}) as fetch:
+            catalogues.search(**request)
+            self.assertNotIn('minimumTagRank', fetch.call_args.args[2]['query'])
+            sample, = catalogues.comparison_searches(request, include_backlist=False)
+            catalogues.search(**sample)
+            query = fetch.call_args.args[2]['query']
+            self.assertIn('minimumTagRank:55', query)
+            self.assertIn('SCORE_DESC', query)
+
+    def test_bad_followup_proof_gets_repaired_without_losing_previous_results(self):
+        store = Store(self.runtime, data_root=self.seed)
+        works = [store.register(canonical('anilist', {
+            'id': n, 'title': f'Œuvre {n}', 'tags': [{'name': 'Vampire', 'rank': 95 if n else 12}],
+            'synopsis': 'Two vampire sisters arrange a reunion. ' * 5})) for n in range(5)]
+        def call(name, **args):
+            return dict(type='function_call', call_id=name, name=name, arguments=json.dumps(args))
+        def answer(indices, quote='vampire sisters'):
+            choices = [dict(candidate_id=works[i]['id'], fit='strong', checks=[], personal_basis=[],
+                            evidence=[dict(source_id=works[i]['id'], field='synopsis', quote=quote)]) for i in indices]
+            body = dict(status='recommendation', recommendations=choices, message='Choix', reservations=['Partiel'])
+            return {'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': json.dumps(body)}]}]}
+        catalogues, client = Mock(), Mock()
+        catalogues.taxonomy.return_value = {'tags': ['Vampire']}
+        catalogues.comparison_searches.return_value = []
+        catalogues.reviews_for_comparison.return_value = {}
+        catalogues.search.side_effect = lambda **args: works if args['source'] == 'anilist' else []
+        def respond(items, context, final_only=False):
+            if client.response.call_count == 1:
+                return {'output': [call('set_request', summary='vampires', search_tags=['Vampires'],
+                                        constraints=[dict(kind='library_scope', value='discovery', user_quote='discovery')]),
+                                   call('local_candidates', query='absent'),
+                                   call('catalogue_search', source='anilist', title='', tags=['Vampires'])]}
+            if client.response.call_count == 2:
+                batch = json.loads(items[-1]['output'])['candidates']
+                self.assertEqual(batch[-1]['id'], works[0]['id'])
+                self.assertTrue(all(c['inspected'] for c in batch))
+                return answer(range(1, 5))
+            if client.response.call_count == 3:
+                return answer([0], 'citation inventée')
+            self.assertIn('Citation ou source invalide', items[-1]['content'])
+            return answer([0])
+        client.response.side_effect = respond
+        job = dict(prompt='Vampires', scope='discovery', count=5, cancel=threading.Event(),
+                   cost_usd=0, input_tokens=0, output_tokens=0)
+        result = Advisor(store, catalogues, client).run(job, lambda _: None)
+        self.assertEqual(client.response.call_count, 4)
+        self.assertEqual({r['candidate_id'] for r in result['recommendations']}, {w['id'] for w in works})
+        self.assertTrue(any(t['tool'] == 'validation' for t in result['trace']))
 
     def test_discovery_saves_four_validated_titles_plus_the_single_followup(self):
         prompt = 'gl vilainess'

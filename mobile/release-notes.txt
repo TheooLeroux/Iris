@@ -1,2 +1,2 @@
-Tu peux ouvrir une autre appli après avoir lancé une recherche. Iris continue à préparer ton conseil en arrière-plan.
-À ton retour, Iris affiche le conseil dès qu’il est prêt. Tu peux aussi le retrouver dans l’historique.
+Iris reconnaît mieux les thèmes qui changent de nom selon les catalogues et privilégie les récits où ils sont au cœur de l’intrigue.
+Si une proposition manque de preuves, Iris garde les titres déjà validés et cherche à compléter ta sélection en respectant tes critères.
